@@ -464,6 +464,7 @@ name regardless of which repo you're in.
 | `node_floor_check` | boolean | `true` | Fail on Node.js pins below `node_floor` |
 | `node_floor` | string | `"22"` | Lowest supported Node.js major |
 | `dependabot_cooldown_check` | boolean | `true` | Fail when a `.github/dependabot.yml` entry has no cooldown, or a cooldown day count under 3 |
+| `dependabot_drift_check` | boolean | `true` | Warn when a Dependabot entry is not daily, has a cooldown other than 3 days, or (github-actions) lacks the `smartwatermelon/github-workflows*` ignore |
 | `release_age_check` | boolean | `true` | Fail when a set npm, pnpm or bun release age is under 3 days |
 | `runner` | string | `"ubuntu-latest"` | Runner label for the job |
 
@@ -478,6 +479,13 @@ The cooldown check exists because both other cooldown rules are off. zizmor's
 `dependabot-cooldown` and Semgrep's `dependabot-missing-cooldown` want 7 days.
 The fleet uses 3 (smartwatermelon/dev-env, 2026-11-02). Without this check, an
 entry with no cooldown at all would pass.
+
+The drift check only warns and never fails the job. It compares each
+`updates` entry with the settings in smartwatermelon/repo-template. Those are
+hardcoded in `standards/check-dependabot-drift.sh`. Update them there when the
+template changes. Each warning names the entry, field, value found and value
+expected. It warns on a cooldown above 3 days too; the cooldown check above
+still fails only below 3.
 
 The release-age check reads `min-release-age` in `.npmrc`. It also reads
 `minimumReleaseAge` in `pnpm-workspace.yaml` and `bunfig.toml`. Semgrep's

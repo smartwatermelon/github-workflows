@@ -65,6 +65,10 @@ on:
         description: Fail when a Dependabot entry has no cooldown or one under 3 days
         type: boolean
         default: true
+      dependabot_drift_check:
+        description: Warn when a Dependabot entry differs from the repo-template settings
+        type: boolean
+        default: true
       release_age_check:
         description: Fail when a set npm, pnpm or bun release age is under 3 days
         type: boolean
@@ -227,7 +231,7 @@ jobs:
           SKIP_ZIZMOR: ${{ inputs.zizmor == false }}
           SKIP_YAMLLINT: ${{ inputs.yamllint == false }}
           SKIP_MARKDOWNLINT: ${{ inputs.markdownlint == false }}
-          SKIP_COOLDOWN_YQ: ${{ inputs.dependabot_cooldown_check == false }}
+          SKIP_COOLDOWN_YQ: ${{ inputs.dependabot_cooldown_check == false && inputs.dependabot_drift_check == false }}
         run: |
           set -euo pipefail
           mkdir -p "${HOME}/.local/bin"; echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
@@ -273,7 +277,7 @@ jobs:
             mkdir -p /tmp/zizmor && tar -xzf /tmp/zizmor.tar.gz -C /tmp/zizmor
             install -m 0755 "$(find /tmp/zizmor -type f -name zizmor | head -1)" "${HOME}/.local/bin/zizmor"
           fi
-          # The cooldown check reads dependabot.yml with yq. Hosted runners
+          # The cooldown and drift checks read dependabot.yml with yq. Hosted runners
           # ship one; self-hosted images may not, so pin our own.
           if [ "${SKIP_COOLDOWN_YQ}" != "true" ]; then
             curl -Lfso /tmp/yq \
@@ -301,6 +305,7 @@ jobs:
           SKIP_MARKDOWNLINT: ${{ inputs.markdownlint == false && 'markdownlint' || '' }}
           SKIP_NODE_FLOOR: ${{ inputs.node_floor_check == false && 'node-floor' || '' }}
           SKIP_COOLDOWN: ${{ inputs.dependabot_cooldown_check == false && 'dependabot-cooldown' || '' }}
+          SKIP_DRIFT: ${{ inputs.dependabot_drift_check == false && 'dependabot-drift' || '' }}
           SKIP_RELEASE_AGE: ${{ inputs.release_age_check == false && 'release-age' || '' }}
           NODE_FLOOR: ${{ inputs.node_floor }}
           CHANGED_SINCE: ${{ steps.scope.outputs.changed_since }}
@@ -310,7 +315,7 @@ jobs:
           skips=()
           for s in "${SKIP_SHELLCHECK}" "${SKIP_YAMLLINT}" "${SKIP_ACTIONLINT}" \
             "${SKIP_ZIZMOR}" "${SKIP_MARKDOWNLINT}" "${SKIP_NODE_FLOOR}" "${SKIP_COOLDOWN}" \
-            "${SKIP_RELEASE_AGE}"; do
+            "${SKIP_DRIFT}" "${SKIP_RELEASE_AGE}"; do
             [ -n "${s}" ] && skips+=("${s}")
           done
           skip_list="$(IFS=,; echo "${skips[*]-}")"

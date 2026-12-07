@@ -200,8 +200,9 @@ if _skipped shellcheck; then echo "== shellcheck: skipped by input"; else
     case "${f}" in
       *.sh|*.bash) files+=("${f}") ;;
       *)
-        if [[ -f "${repo}/${f}" ]] &&
-          head -c 64 "${repo}/${f}" 2>/dev/null | head -1 | grep -qE '^#!.*\b(ba)?sh\b'; then
+        first=""
+        [[ -f "${repo}/${f}" ]] && first="$(head -c 64 "${repo}/${f}" 2>/dev/null | head -1 || true)"
+        if [[ -n "${first}" ]] && grep -qE '^#!.*\b(ba)?sh\b' <<<"${first}"; then
           files+=("${f}")
         fi
         ;;
@@ -308,6 +309,12 @@ fi
 if _skipped release-age; then echo "== release-age: skipped by input"; else
   _header release-age
   _lint release-age bash "${config_dir}/check-release-age.sh" "${repo}" 3
+fi
+
+# dependabot-drift: warning-only (github-workflows#231); never adds to failed[].
+if _skipped dependabot-drift; then echo "== dependabot-drift: skipped by input"; else
+  _header dependabot-drift
+  bash "${config_dir}/check-dependabot-drift.sh" "${repo}"
 fi
 
 # claude-ignore: warning-only (dev-env#178); never adds to failed[].

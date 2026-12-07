@@ -17,3 +17,5 @@ jobs:
     with:
       # No cooldown here by decision: see the dependabot-cooldown note in zizmor.yml (#123).
       dependabot_cooldown_check: false
+      # Same reason: this repo has no cooldown by decision (#123).
+      dependabot_drift_check: false

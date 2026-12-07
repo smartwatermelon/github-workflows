@@ -36,23 +36,29 @@ if ! command -v yq >/dev/null; then
   exit 0
 fi
 
-# One row per entry; absent values print as "(missing)".
-if ! rows="$(WANT_IGNORE="${want_ignore}" yq -r '
+# One row per entry; the unit separator never collapses an empty field.
+sep=$'\x1f'
+errf="$(mktemp)"
+trap 'rm -f "${errf}"' EXIT
+if ! rows="$(SEP="${sep}" WANT_IGNORE="${want_ignore}" yq -r '
     .updates // [] | to_entries | .[] |
     select((.value | type) != "!!map") |= (.value = {"package-ecosystem": "NOT-A-MAPPING"}) |
     [ (.key | tostring),
       (.value["package-ecosystem"] // "?"),
-      (.value.directory // (.value.directories // ["?"] | join(","))),
+      ((.value.directory // (.value.directories // [] | join(","))) | (select(. != "") // "(no directory)")),
       (.value.schedule.interval // "(missing)" | tostring),
       (.value.cooldown["default-days"] // "(missing)" | tostring),
       ((.value.ignore // []) | map(select(.["dependency-name"] == strenv(WANT_IGNORE))) | length > 0 | tostring)
-    ] | join("\t")' "${cfg}" 2>&1)"; then
-  _warn "${where}: could not parse, drift not checked: ${rows}"
+    ] | join(strenv(SEP))' "${cfg}" 2>"${errf}")"; then
+  _warn "${where}: could not parse, drift not checked: ${rows} $(<"${errf}")"
   exit 0
+fi
+if [[ -s "${errf}" ]]; then
+  _warn "${where}: yq wrote to stderr: $(<"${errf}")"
 fi
 
 warned=0
-while IFS=$'\t' read -r idx eco dir interval days has_ignore; do
+while IFS="${sep}" read -r idx eco dir interval days has_ignore; do
   [[ -n "${idx}" ]] || continue
   label="${where} updates[${idx}] (${eco} ${dir})"
   if [[ "${eco}" == "NOT-A-MAPPING" ]]; then

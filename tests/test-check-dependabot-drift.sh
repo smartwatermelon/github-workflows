@@ -18,6 +18,11 @@ fixture() {
 # run REPO: sets out and rc.
 out=""; rc=0
 run() { rc=0; out="$(bash "${checker}" "$1" 2>&1)" || rc=$?; }
+# A yq that writes to stderr on success, then runs the real one.
+real_yq="$(command -v yq)"
+mkdir -p "${tmp}/noisy"
+printf '#!/usr/bin/env bash\necho "noisy yq note" >&2\nexec "%s" "$@"\n' "${real_yq}" >"${tmp}/noisy/yq"
+chmod +x "${tmp}/noisy/yq"
 # warns LABEL REPO PATTERN...: exit 0 and every PATTERN in the output.
 warns() {
   local label="$1" repo="$2" p; shift 2
@@ -73,6 +78,13 @@ fixture broken $'updates: [\n  - {'
 warns "malformed YAML is reported, not fatal" "${fx}" "could not parse"
 fixture scalar $'version: 2\nupdates:\n  - just-a-string'
 warns "non-mapping entry is reported, not fatal" "${fx}" "could not parse"
+fixture emptydir $'version: 2\nupdates:\n  - package-ecosystem: npm\n    directory: ""\n    schedule:\n      interval: weekly\n    cooldown:\n      default-days: 3'
+warns "empty directory gets a placeholder and keeps the columns" "${fx}" "updates[0] (npm (no directory))" "schedule.interval found weekly"
+fixture nodir $'version: 2\nupdates:\n  - package-ecosystem: npm\n    schedule:\n      interval: weekly\n    cooldown:\n      default-days: 3'
+warns "missing directory gets a placeholder and keeps the columns" "${fx}" "updates[0] (npm (no directory))" "schedule.interval found weekly"
+fixture noisyok "$(gha daily 3 y)"
+rc=0; out="$(PATH="${tmp}/noisy:${PATH}" bash "${checker}" "${fx}" 2>&1)" || rc=$?
+if [[ "${rc}" -eq 0 && "${out}" == *"::warning title=dependabot-drift::"*"yq wrote to stderr: noisy yq note"* && "${out}" != *"expected"* ]]; then _ok "yq stderr on success is a warning, not a data row"; else _bad "noisy yq: rc=${rc} out=${out}"; fi
 mkdir -p "${tmp}/nofile"
 run "${tmp}/nofile"
 if [[ "${rc}" -eq 0 && "${out}" == *"::notice::no .github/dependabot.yml"* && "${out}" != *"::warning"* ]]; then _ok "no dependabot.yml is a notice"; else _bad "no file: rc=${rc} out=${out}"; fi

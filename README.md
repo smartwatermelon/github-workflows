@@ -371,6 +371,15 @@ proposes a lower one. A scratch repo measured both, with the old form as
 the control (smartwatermelon/dev-env#229). The old tags stay, because
 callers still pin them. Nothing new is cut in that form.
 
+**This rule covers every workflow in this repo.** Cut each new exact tag
+as `<workflow>/vX.Y.Z`. Never cut a new dash-form exact tag
+(`<workflow>-vX.Y.Z`) for any workflow. The floating tags of
+`standards-check`, `semgrep-scan`, `netlify-site-checks` and `auto-tag`
+are still dash-form, such as `standards-check-v1`. They are current, and
+callers keep using them for now. Their sections below give the details.
+[Issue #256](https://github.com/smartwatermelon/github-workflows/issues/256)
+tracks the move to slash-form floating tags.
+
 Releases: `dependabot-auto-merge/v3.3.2` needs a readable diff only for
 files that can hold a `uses:` pin: workflows and `action.yml`. The API
 gives no diff for a large change, and v3.3.1 blocked a 1,610-line
@@ -563,7 +572,15 @@ without merging.
 | Tag | Meaning |
 | ----- | --------- |
 | `standards-check-v1` | **Recommended for callers.** Floating major — moved manually and human-authorized, exactly like `@v3` above. |
-| `standards-check-vX.Y.Z` | Exact release. Pin only with a specific reason to freeze; see the "Prefer floating `@v3`" discussion above — the same trade-off applies here. |
+| `standards-check/vX.Y.Z` | Exact release, in slash form since `standards-check/v1.2.0`. Pin only with a specific reason to freeze. See the "Prefer floating `@v3`" discussion above. The same trade-off applies here. |
+
+The older exact tags `standards-check-v1.0.0` and `standards-check-v1.1.0`
+stay in place. Never cut a new exact tag in the dash form. The floating
+pin is still the dash form and is current. A move to a slash-form floating
+tag is tracked in
+[issue #256](https://github.com/smartwatermelon/github-workflows/issues/256).
+That move is required before anyone removes the Dependabot ignore for this
+repo.
 
 This workflow uses its own prefixed tag namespace for the same reason
 `dependabot-auto-merge` does: git tags in this repo are repo-scoped, not
@@ -719,7 +736,12 @@ selection, including that its default matches the workflow input's.
 
 | Tag | Meaning |
 | ----- | --------- |
-| `netlify-site-checks-v1` | Floating major for callers, moved manually and human-authorized, like `standards-check-v1`. |
+| `netlify-site-checks-v1` | Floating major for callers, moved manually and human-authorized, like `standards-check-v1`. It is still the dash form and is current. |
+| `netlify-site-checks/vX.Y.Z` | Exact release, in slash form since `netlify-site-checks/v1.1.0`. |
+
+Never cut a new exact tag in the dash form. The move to a slash-form floating
+tag is tracked in
+[issue #256](https://github.com/smartwatermelon/github-workflows/issues/256).
 
 Prefixed for the same reason as `standards-check-v*`: tags in this repo are
 repo-scoped, not per-file.
@@ -811,8 +833,12 @@ moving. It never touches this repo's tags.
 
 | Tag | Meaning |
 | ----- | --------- |
-| `auto-tag-v1` | Floating major for callers, moved manually and human-authorized, like `standards-check-v1`. |
-| `auto-tag-vX.Y.Z` | Exact release. |
+| `auto-tag-v1` | Floating major for callers, moved manually and human-authorized, like `standards-check-v1`. It is still the dash form and is current. |
+| `auto-tag/vX.Y.Z` | Exact release, in slash form since `auto-tag/v1.0.0`. |
+
+The older exact tag `auto-tag-v1.0.0` stays in place. Never cut a new exact
+tag in the dash form. The move to a slash-form floating tag is tracked in
+[issue #256](https://github.com/smartwatermelon/github-workflows/issues/256).
 
 Prefixed for the same reason as `standards-check-v*`.
 
@@ -926,7 +952,12 @@ stable job name and `uses:` ref.
 
 | Tag | Meaning |
 | ----- | --------- |
-| `semgrep-scan-v1` | Floating major for callers, moved manually and human-authorized, like `standards-check-v1`. |
+| `semgrep-scan-v1` | Floating major for callers, moved manually and human-authorized, like `standards-check-v1`. It is still the dash form and is current. |
+| `semgrep-scan/vX.Y.Z` | Exact release, in slash form from the first release, `semgrep-scan/v1.0.0`. |
+
+Never cut a new exact tag in the dash form. The move to a slash-form floating
+tag is tracked in
+[issue #256](https://github.com/smartwatermelon/github-workflows/issues/256).
 
 Prefixed for the same reason as `standards-check-v*`.
 

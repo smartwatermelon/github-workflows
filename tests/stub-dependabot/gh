@@ -4,6 +4,7 @@
 # branch's failing names from main-runs / main-statuses (already --jq-filtered),
 # and the PR files API body from files.json.
 # A file fail.<cmd>[-<sub>] in STUB_DIR (fail.api, fail.pr-merge) makes it exit 1.
+# merge.seq scripts pr merge per attempt (see below).
 # Each call is logged with the GH_TOKEN it ran under.
 set -euo pipefail
 : "${STUB_DIR:?}"
@@ -40,7 +41,20 @@ case "$1 ${2:-}" in
   "api "*/pulls/*/files)
     cat "${STUB_DIR}/files.json"
     ;;
-  "pr review" | "pr merge" | "pr edit" | "label create") ;;
+  "pr merge")
+    # merge.seq: one line per attempt, "ok" or the error gh prints; the last line repeats.
+    if [[ -f "${STUB_DIR}/merge.seq" ]]; then
+      n=$(($(cat "${STUB_DIR}/merge.count" 2>/dev/null || echo 0) + 1))
+      echo "${n}" >"${STUB_DIR}/merge.count"
+      line="$(sed -n "${n}p" "${STUB_DIR}/merge.seq")"
+      [[ -n "${line}" ]] || line="$(tail -n 1 "${STUB_DIR}/merge.seq")"
+      if [[ "${line}" != ok ]]; then
+        printf '%s\n' "${line}" >&2
+        exit 1
+      fi
+    fi
+    ;;
+  "pr review" | "pr edit" | "label create") ;;
   *)
     echo "stub gh: unhandled $*" >&2
     exit 99

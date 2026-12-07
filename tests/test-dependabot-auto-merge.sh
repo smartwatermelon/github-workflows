@@ -434,7 +434,7 @@ printf '%s\n' "netlify/site/deploy-preview" >"${STUB_DIR}/main-statuses"
 gate
 _expect_gate "failures all red on main too -> main-red" blocked main-red "build (20.x, ubuntu), netlify/site/deploy-preview"
 if _called "commits/main/check-runs"; then _ok "main-red reads the base branch"; else _bad "base branch not read"; fi
-if _called "commits/main/status" && ! grep -F "[token=" "${STUB_DIR}/calls.log" | grep -qvF "[token=checks-token]"; then
+if _called "commits/main/status" && ! grep -qvF "[token=checks-token]" < <(grep -F "[token=" "${STUB_DIR}/calls.log"); then
   _ok "base-branch reads run as the App token"
 else
   _bad "base-branch tokens: $(<"${STUB_DIR}/calls.log")"
@@ -509,10 +509,15 @@ merge() {
   rc=0
   out="$(PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out" \
     PR_URL=https://github.com/acme/site/pull/7 HEAD_SHA="${sha}" \
-    GH_TOKEN=ambient APP_TOKEN="${APP-app-token}" \
+    GH_TOKEN=ambient APP_TOKEN="${APP-app-token}" MERGE_ATTEMPTS=3 MERGE_PAUSE_SECONDS=0 \
     bash -c "${merge_sh}" 2>&1)" || rc=$?
   reason="$(_out reason)"
+  merges="$(grep -c '^pr merge ' "${STUB_DIR}/calls.log" || true)"
+  pinned="$(grep -c "^pr merge --squash --delete-branch --match-head-commit ${sha} " "${STUB_DIR}/calls.log" || true)"
 }
+base_err="GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)"
+# Unverified wording: GitHub's error when --match-head-commit no longer matches the head.
+head_err="GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"
 _fixture
 printf '%s\n' "dependencies" "dependabot-blocked" "dependabot-blocked:timeout" >"${STUB_DIR}/labels"
 merge
@@ -560,8 +565,51 @@ fi
 
 _fixture; : >"${STUB_DIR}/fail.pr-merge"
 merge
-if [[ "${rc}" -eq 0 && "${reason}" == "merge-failed" ]]; then _ok "merge failure -> merge-failed, never red"; else _bad "merge failure: rc=${rc} reason='${reason}'"; fi
+if [[ "${rc}" -eq 0 && "${reason}" == "merge-failed" && "${merges}" -eq 1 ]]; then
+  _ok "merge failure -> merge-failed once, never red, no retry"
+else
+  _bad "merge failure: rc=${rc} reason='${reason}' merges=${merges}"
+fi
 if _called "pr edit"; then _bad "unexpected pr edit"; else _ok "no label edit when none are stale"; fi
+
+# --- merge retry after a base-branch race (#248) ---
+_fixture; printf '%s\n' "${base_err}" ok >"${STUB_DIR}/merge.seq"
+merge
+if [[ "${rc}" -eq 0 && -z "${reason}" && "${merges}" -eq 2 && "${pinned}" -eq 2 ]] \
+  && grep -qF "Base branch was modified" <<<"${out}"; then
+  _ok "base branch modified, then success -> merged on attempt 2, head pinned on both"
+else
+  _bad "base race retry: rc=${rc} reason='${reason}' merges=${merges} pinned=${pinned} out=${out}"
+fi
+_fixture; printf '%s\n' "${base_err}" >"${STUB_DIR}/merge.seq"
+merge
+if [[ "${rc}" -eq 0 && "${reason}" == "merge-failed" && "${merges}" -eq 3 && "${pinned}" -eq 3 ]] \
+  && grep -qF "3 attempts" <<<"${out}"; then
+  _ok "base branch modified on every attempt -> merge-failed after 3 attempts"
+else
+  _bad "base race exhausted: rc=${rc} reason='${reason}' merges=${merges} pinned=${pinned} out=${out}"
+fi
+_fixture; printf '%s\n' "GraphQL: Pull request is not mergeable (mergePullRequest)" ok >"${STUB_DIR}/merge.seq"
+merge
+if [[ "${rc}" -eq 0 && "${reason}" == "merge-failed" && "${merges}" -eq 1 ]]; then
+  _ok "other merge error -> merge-failed at once, no retry"
+else
+  _bad "other error: rc=${rc} reason='${reason}' merges=${merges}"
+fi
+_fixture; printf '%s\n' "${head_err}" ok >"${STUB_DIR}/merge.seq"
+merge
+if [[ "${rc}" -eq 0 && "${reason}" == "merge-failed" && "${merges}" -eq 1 ]]; then
+  _ok "head branch modified -> merge-failed at once, no retry"
+else
+  _bad "head mismatch: rc=${rc} reason='${reason}' merges=${merges}"
+fi
+_fixture; printf '%s\n' "${base_err}" "${head_err}" ok >"${STUB_DIR}/merge.seq"
+merge
+if [[ "${rc}" -eq 0 && "${reason}" == "merge-failed" && "${merges}" -eq 2 ]]; then
+  _ok "base race, then another error -> merge-failed, no further retry"
+else
+  _bad "race then other error: rc=${rc} reason='${reason}' merges=${merges}"
+fi
 
 # --- label step --------------------------------------------------------
 label() { # label REASON
@@ -670,6 +718,14 @@ if [[ "${settle}" =~ ^[0-9]+$ && "${wait_s}" =~ ^[0-9]+$ ]] && ((wait_s <= 3600 
   _ok "the wait (${wait_s}s, settle included) ends at least 5 min before the 1-hour read token expires"
 else
   _bad "wait ${wait_s}s settle ${settle}s outlives the 1-hour App token"
+fi
+attempts="$(_yq "${steps_q}[${i_merge}].env.MERGE_ATTEMPTS")"
+pause="$(_yq "${steps_q}[${i_merge}].env.MERGE_PAUSE_SECONDS")"
+if [[ "${attempts}" =~ ^[0-9]+$ && "${pause}" =~ ^[0-9]+$ ]] \
+  && ((attempts >= 2 && attempts <= 5 && pause >= 10 && (attempts - 1) * pause <= 300)); then
+  _ok "merge retry: ${attempts} attempts, ${pause}s apart, under 5 min of the job budget"
+else
+  _bad "merge retry env: attempts='${attempts}' pause='${pause}'"
 fi
 gate_if="$(_yq "${steps_q}[${i_gate}].if")"
 if [[ "${gate_if}" == *"steps.policy.outputs.decision == 'gate'"* ]]; then

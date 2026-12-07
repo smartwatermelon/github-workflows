@@ -513,6 +513,9 @@ jobs:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # At most 1 min of retries; the job's 70 min timeout has 15 min spare after the wait.
+          MERGE_ATTEMPTS: '3'
+          MERGE_PAUSE_SECONDS: '30'
         run: |
           set -uo pipefail
           # Approve as the App: a ruleset that requires a review rejects
@@ -534,11 +537,30 @@ jobs:
             exit 0
           fi
           # Not --auto: it survives a rebase and then waits on required checks only.
-          if ! GH_TOKEN="$APP_TOKEN" gh pr merge --squash --delete-branch \
-              --match-head-commit "$HEAD_SHA" "$PR_URL"; then
-            echo "reason=merge-failed" >> "$GITHUB_OUTPUT"
-            echo "::warning::Merge failed — head moved, approval missing, or branch protection blocked it."
-          fi
+          # Retry only when another merge to the base won the race (#248). Every
+          # attempt keeps --match-head-commit, so a moved head never merges.
+          merge_err=$(mktemp)
+          attempt=1
+          while :; do
+            if GH_TOKEN="$APP_TOKEN" gh pr merge --squash --delete-branch \
+                --match-head-commit "$HEAD_SHA" "$PR_URL" 2>"$merge_err"; then
+              exit 0
+            fi
+            cat "$merge_err" >&2
+            if ! grep -qiE 'base branch (was |has been )?modified' "$merge_err"; then
+              echo "reason=merge-failed" >> "$GITHUB_OUTPUT"
+              echo "::warning::Merge failed — head moved, approval missing, or branch protection blocked it."
+              exit 0
+            fi
+            if [ "$attempt" -ge "$MERGE_ATTEMPTS" ]; then
+              echo "reason=merge-failed" >> "$GITHUB_OUTPUT"
+              echo "::warning::Merge failed: the base branch kept changing across $MERGE_ATTEMPTS attempts."
+              exit 0
+            fi
+            echo "::notice::Base branch was modified by another merge; retrying in ${MERGE_PAUSE_SECONDS}s."
+            sleep "$MERGE_PAUSE_SECONDS"
+            attempt=$(( attempt + 1 ))
+          done
 
       - name: Label blocked PR
         if: >-

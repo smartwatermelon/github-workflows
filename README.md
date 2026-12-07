@@ -144,6 +144,10 @@ gate covers the other risk, a bump that breaks the build.
   red `build` that is not required would otherwise merge.
 - It then merges directly with `--match-head-commit`, not `--auto`, so a
   later Dependabot rebase cannot inherit an armed auto-merge.
+- Sometimes another merge changes the base branch first ("Base branch
+  was modified"). The merge then tries again: 3 attempts in all, 30
+  seconds apart. Each attempt keeps `--match-head-commit`. Any other
+  merge error stops at once (#248).
 - Since v3.1 the merge runs as the `dependabot-merge-swm` GitHub App. A
   merge made with `GITHUB_TOKEN` starts no `push` workflows, so nothing
   checked `main` after a gate merge (smartwatermelon/dev-env#229). The
@@ -240,7 +244,7 @@ these labels.
 | `dependabot-blocked:no-sanity-check` | The caller names no `sanity_checks`, or a named check never ran or never passed. |
 | `dependabot-blocked:no-checks` | No other check ran, or every other check was skipped. Add a required check such as `standards-check`. |
 | `dependabot-blocked:cannot-evaluate` | Something can't be read: empty `dependency-names` or `updated-dependencies-json`, or the PR head, check list or diff. Also a first-party pin change with no clear direction, or a run that can't see its own check run. |
-| `dependabot-blocked:merge-failed` | No App token for the check reads or the merge. Or the gate passed and `gh pr merge` failed: head moved, approval missing, or branch protection. |
+| `dependabot-blocked:merge-failed` | No App token for the check reads or the merge. Or the gate passed and `gh pr merge` failed: head moved, approval missing, branch protection, or the base branch kept changing for all 3 attempts. |
 | `dependabot-blocked:downgrade` | A dependency goes down, changes tag family, or has no comparable version. Or the diff moves a `smartwatermelon/github-workflows` pin down or to another tag family. Since v3.2. |
 | `dependabot-blocked:first-party-pin` | The diff moves a `smartwatermelon/github-workflows` pin up. First-party pins move by hand. Since v3.3. |
 

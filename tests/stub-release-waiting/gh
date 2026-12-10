@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Stub gh for test-release-waiting.sh. Every argv goes to ${STUB_DIR}/calls.log.
+
+# issues.json: `gh issue list` output. files/<owner>__<repo>: caller file; absent means 404.
+
+# label-exists: the label GET returns 200. created-body, edited-body: copies of --body-file.
+set -euo pipefail
+: "${STUB_DIR:?}"
+printf '%s\n' "${*//$'\n'/\\n}" >>"${STUB_DIR}/calls.log"
+
+body_file=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i += 1)); do
+  [[ "${args[i]}" == "--body-file" ]] && body_file="${args[i + 1]}"
+done
+
+case "$1 ${2-}" in
+  "issue list")
+    if [[ -f "${STUB_DIR}/issues.json" ]]; then cat "${STUB_DIR}/issues.json"; else echo '[]'; fi
+    ;;
+  "issue create")
+    cp "${body_file}" "${STUB_DIR}/created-body"
+    echo "https://github.com/smartwatermelon/github-workflows/issues/101"
+    ;;
+  "issue edit")
+    cp "${body_file}" "${STUB_DIR}/edited-body"
+    ;;
+  "issue close" | "issue comment" | "label create") ;;
+  api*)
+    path="${!#}"
+    case "${path}" in
+      repos/*/contents/*)
+        rest="${path#repos/}"
+        key="${rest%%/contents/*}"
+        f="${STUB_DIR}/files/${key//\//__}"
+        if [[ -f "${f}" ]]; then cat "${f}"; else
+          echo '{"message":"Not Found","status":"404"}'
+          echo "gh: Not Found (HTTP 404)" >&2
+          exit 1
+        fi
+        ;;
+      repos/*/labels/*)
+        if [[ -f "${STUB_DIR}/label-exists" ]]; then echo '{"name":"release-waiting"}'; else
+          echo "gh: Not Found (HTTP 404)" >&2
+          exit 1
+        fi
+        ;;
+      *) echo "stub gh: unexpected api path ${path}" >&2; exit 3 ;;
+    esac
+    ;;
+  *) echo "stub gh: unexpected call: $*" >&2; exit 3 ;;
+esac

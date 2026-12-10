@@ -423,6 +423,21 @@ Release order:
 
 v3.3.1 skipped this order: `v3` moved before any canary ran it.
 
+### Release waiting alerts
+
+`release-waiting.yml` compares each floating tag with the newest exact
+release of its major, for every family in `release-waiting/families.tsv`.
+It runs when a `<workflow>/vX.Y.Z` tag is pushed, once a day, and by hand.
+When a release waits, it opens one issue for that family, assigned to
+twistedmelonman and labeled `release-waiting`. The title starts with
+`ACTION: release waiting:`. The issue lists the canary pins, the proof
+steps, and the exact commands to move the tag. It also sends one ntfy push
+when the issue opens, if the `NTFY_TOPIC` secret is set. A floating tag on
+a commit that no release tag points at gets a warning in the issue. The
+next run after the tag moves closes the issue. The workflow never moves a
+tag. `bash release-waiting/check-release-waiting.sh --dry-run` shows what
+it would do.
+
 ---
 
 ## `standards-check.yml`

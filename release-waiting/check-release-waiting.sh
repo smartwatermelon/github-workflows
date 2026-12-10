@@ -174,8 +174,8 @@ render_body() {
   echo "## What is waiting"
   echo
   if [[ "${state}" == ahead ]]; then
-    echo "The floating tag \`${floating}\` points at \`${fs}\`. No \`${prefix}\` release tag points at that commit."
-    echo "It is ahead of the newest release, \`${release}\` at \`${rs}\`. Callers run code that was never released."
+    echo "The floating tag \`${floating}\` points at \`${fs}\`. ${off_text}"
+    echo "It is ahead of the newest release of its major, \`${release}\` at \`${rs}\`."
   else
     echo "The release \`${release}\` is ready. The floating tag \`${floating}\` does not point at it yet."
     echo "Callers that pin \`${floating}\` do not get this release until the tag moves."
@@ -188,7 +188,7 @@ render_body() {
   if [[ "${off_release}" == true && "${state}" != ahead ]]; then
     echo
     echo "> [!WARNING]"
-    echo "> No \`${prefix}\` release tag points at \`${fs}\`, the commit of \`${floating}\`. Callers run code that was never released."
+    echo "> \`${floating}\` points at \`${fs}\`. ${off_text}"
   fi
   echo
   echo "## Canary status"
@@ -250,9 +250,13 @@ while IFS=$'\t' read -r -u 3 family floating prefix major canaries proof; do
     [[ "${v}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || continue
     printf '%s\t%s\t%s\t%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${name}"
   done | sort -t $'\t' -k1,1n -k2,2n -k3,3n)"
+  other_release=""
   while IFS=$'\t' read -r vmaj _ _ name; do
     [[ -z "${name}" ]] && continue
-    [[ "${vmaj}" == "${major}" ]] || continue
+    if [[ "${vmaj}" != "${major}" ]]; then
+      [[ "${tag_commit[${name}]}" == "${float_sha}" ]] && other_release="${name}"
+      continue
+    fi
     major_release_shas+="${tag_commit[${name}]}"$'\n'
     release="${name}"; rel_sha="${tag_commit[${name}]}"
   done <<<"${newest}"
@@ -287,10 +291,15 @@ while IFS=$'\t' read -r -u 3 family floating prefix major canaries proof; do
   fi
 
   lagging=$((lagging + 1))
+  if [[ -n "${other_release}" ]]; then
+    off_text="That is \`${other_release}\`, a release of another major."
+  else
+    off_text="No \`${prefix}${major}.X.Y\` release points at that commit. Callers run code that was never released."
+  fi
   rel_epoch="$(release_epoch "${release}")"
   waited=$(((now - rel_epoch) / 86400))
   if [[ "${state}" == ahead ]]; then
-    title="${title_prefix} ${family} ${floating} is on no release"
+    title="${title_prefix} ${family} ${floating} is on ${other_release:-no release}"
   else
     title="${title_prefix} ${family} ${release} -> ${floating}"
   fi

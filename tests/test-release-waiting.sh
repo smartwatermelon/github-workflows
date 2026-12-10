@@ -133,6 +133,7 @@ git -C "${r}" tag fam/v1.1.0 "${c[3]}"
 git -C "${r}" tag fam-v1 "${c[2]}"
 _run
 _has "floating tag on no release: warning" "[!WARNING]" "${STUB_DIR}/created-body"
+_has "floating tag on no release: says never released" "No \`fam/v1.X.Y\` release points at that commit." "${STUB_DIR}/created-body"
 _has "floating tag on no release: still gives the move" "origin ${c[3]}:refs/tags/fam-v1" "${STUB_DIR}/created-body"
 
 _case ahead
@@ -140,6 +141,7 @@ git -C "${r}" tag fam/v1.0.0 "${c[2]}"
 git -C "${r}" tag fam-v1 "${c[4]}"
 _run
 _has "floating tag ahead of every release: issue" "--title ACTION: release waiting: fam fam-v1 is on no release" "${STUB_DIR}/calls.log"
+_has "ahead: says never released" "Callers run code that was never released." "${STUB_DIR}/created-body"
 _lacks "ahead: no command that walks the tag back" "force-with-lease" "${STUB_DIR}/created-body"
 
 _case annotated
@@ -171,7 +173,9 @@ git -C "${r}" tag fam/v2.0.0 "${c[4]}"
 git -C "${r}" tag fam-v1 "${c[4]}"
 _run
 _has "floating tag on another major's release is flagged" "state=ahead off_release=true" "${out}"
-_has "another major's release: issue opened" "issue create" "${STUB_DIR}/calls.log"
+_has "another major's release: title names it" "--title ACTION: release waiting: fam fam-v1 is on fam/v2.0.0" "${STUB_DIR}/calls.log"
+_has "another major's release: body names it" "That is \`fam/v2.0.0\`, a release of another major." "${STUB_DIR}/created-body"
+_lacks "another major's release: no never-released claim" "never released" "${STUB_DIR}/created-body"
 
 _case versort
 git -C "${r}" tag fam/v1.9.0 "${c[2]}"

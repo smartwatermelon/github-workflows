@@ -1,0 +1,48 @@
+name: Release Waiting Alert
+
+# One issue per release that waits for its floating tag. README.md "Release waiting alerts".
+
+# This workflow never creates, moves or deletes a tag.
+
+on:
+  # A tag pushed by a person or an App starts this run; GITHUB_TOKEN pushes and 4+ tags at once do not.
+  push:
+    # GitHub's filter syntax supports [0-9] and +; its docs list v[12].[0-9]+.[0-9]+ as an example.
+    tags: ['*/v[0-9]+.[0-9]+.[0-9]+']
+  # Backstop and the path that closes issues. The dev-env digest's daily schedule
+  # fires, but 7 to 22 hours late.
+  schedule:
+    - cron: '17 15 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# Two release tags on one commit start two runs; queue them so they cannot open duplicate issues.
+concurrency:
+  group: release-waiting
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # read the script and the history for ancestry
+      issues: write # open, update and close the alert issues and their label
+    steps:
+      # A tag push runs this file from the tagged commit; check out main so the
+      # newest script and families.tsv run. Full history for ancestry.
+      - name: Checkout main with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Tag positions come from ls-remote inside the script, never from local refs.
+      - name: Check floating tags against the newest releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_REPO: ${{ github.repository }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: bash release-waiting/check-release-waiting.sh --repo-dir . --remote origin

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stub curl for test-release-waiting.sh: logs the headers and URL, reads the message, sends nothing.
+set -euo pipefail
+: "${STUB_DIR:?}"
+printf '%s\n' "$*" >>"${STUB_DIR}/curl.log"
+cat >/dev/null

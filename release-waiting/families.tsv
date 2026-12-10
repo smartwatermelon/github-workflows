@@ -1,0 +1,17 @@
+# Families watched by check-release-waiting.sh. Tab-separated, one family per line.
+# Use "-" for an empty field: bash read collapses empty tab-separated fields.
+#
+# family: the reusable workflow's file name without .yml.
+# floating: the tag callers pin, moved by hand.
+# exact_prefix: the release tag prefix; a release is <exact_prefix><major>.<minor>.<patch>.
+# major: only releases of this major can move the floating tag.
+# canaries: comma-separated owner/repo:path caller files that pin an exact release.
+# proof: the README proof step for this family, shown as an unchecked box.
+#
+# The move to slash-form floating tags (issue 256) is an edit to the floating column.
+#family	floating	exact_prefix	major	canaries	proof
+standards-check	standards-check-v1	standards-check/v	1	nightowlstudiollc/reliquarist:.github/workflows/standards-check.yml	On each canary, one standards check run on the release passed.
+semgrep-scan	semgrep-scan-v1	semgrep-scan/v	1	nightowlstudiollc/reliquarist:.github/workflows/semgrep-scan.yml	On each canary, one Semgrep scan run on the release passed.
+netlify-site-checks	netlify-site-checks-v1	netlify-site-checks/v	1	-	One site repo ran the release on a preview and a production deploy.
+auto-tag	auto-tag-v1	auto-tag/v	1	-	One caller repo tagged a push to main with the release.
+dependabot-auto-merge	dependabot-auto-merge/v3	dependabot-auto-merge/v	3	smartwatermelon/github-workflows:.github/workflows/self-dependabot-auto-merge.yml,nightowlstudiollc/reliquarist:.github/workflows/dependabot-auto-merge.yml	On each canary, the gate merged one Dependabot PR, and the push run on main for that merge passed.

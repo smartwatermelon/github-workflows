@@ -380,6 +380,18 @@ callers keep using them for now. Their sections below give the details.
 [Issue #256](https://github.com/smartwatermelon/github-workflows/issues/256)
 tracks the move to slash-form floating tags.
 
+Newer releases: Tag `dependabot-auto-merge/v3.3.4` retries a merge that
+lost a base-branch race. Two Dependabot PRs can pass the gate together.
+The second merge then failed with "Base branch was modified". The PR
+stayed labeled `merge-failed`. The merge step now makes up to 3 attempts,
+30 seconds apart. It retries only that error. Every attempt keeps
+`--match-head-commit`. This release also carries the
+`actions/create-github-app-token` 3.4.0 bump. Tag
+`dependabot-auto-merge/v3.3.3` approves the PR as the
+`dependabot-merge-swm` App. A ruleset that requires one approval accepts
+that approval. Before, the approval came from `GITHUB_TOKEN`. Such a
+ruleset rejects it.
+
 Releases: `dependabot-auto-merge/v3.3.2` needs a readable diff only for
 files that can hold a `uses:` pin: workflows and `action.yml`. The API
 gives no diff for a large change, and v3.3.1 blocked a 1,610-line

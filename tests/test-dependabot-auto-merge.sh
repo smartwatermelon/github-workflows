@@ -707,8 +707,8 @@ else
   _bad "read token permissions: ${read_with}"
 fi
 secret_steps="$(_yq "[${steps_q}[] | select(tostring | test(\"secrets\\.MERGE_APP\")) | .name] | join(\",\")")"
-if [[ "${secret_steps}" == "Mint App token for check reads,Mint merge App token" ]]; then
-  _ok "only the two token steps read the App secrets"
+if [[ "${secret_steps}" == "Mint App token for the policy status,Mint App token for check reads,Mint merge App token" ]]; then
+  _ok "only the three token steps read the App secrets"
 else
   _bad "steps reading App secrets: ${secret_steps}"
 fi
@@ -738,6 +738,369 @@ if [[ "${policy_deps}" == *"updated-dependencies-json"* ]]; then
   _ok "metadata check reads every dependency from updated-dependencies-json"
 else
   _bad "policy DEPS_JSON not wired: ${policy_deps}"
+fi
+
+# --- event mode (v3.4, smartwatermelon/dev-env#352) ----------------------
+_estep() { yq ".jobs.evaluate.steps[] | select(.name == \"$1\") | .run" "${wf}"; }
+record_sh="$(_step 'Record policy result')"
+find_sh="$(_estep 'Find the PR and its policy pass')"
+once_sh="$(_estep 'Evaluate checks once')"
+for s in "${record_sh}" "${find_sh}" "${once_sh}"; do
+  [[ -n "${s}" && "${s}" != "null" ]] || { echo "could not extract event mode run blocks"; exit 1; }
+done
+ctx=dependabot-gate/policy
+other_sha="fedcba9876543210fedcba9876543210fedcba98"
+
+# Policy run: records the result on the head SHA as the merge App.
+record() { # record DECISION. Env: TOKEN, STATUS_FAIL=1
+  _fixture
+  if [[ -n "${STATUS_FAIL-}" ]]; then : >"${STUB_DIR}/fail.status-post"; fi
+  rc=0
+  out="$(PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out" GH_TOKEN="${TOKEN-status-token}" \
+    REPO=acme/site HEAD_SHA="${sha}" DECISION="$1" POLICY_CONTEXT="${ctx}" \
+    RUN_URL="https://github.com/acme/site/actions/runs/${run_id}" bash -c "${record_sh}" 2>&1)" || rc=$?
+  recorded="$(_out passed)"; lost="$(_out lost_block)"; reason="$(_out reason)"
+}
+record gate
+if [[ "${rc}" -eq 0 && "${recorded}" == true && -z "${reason}" ]] \
+  && _called "api repos/acme/site/statuses/${sha} --method POST --silent -f state=success -f context=${ctx}" \
+  && _called "[token=status-token]"; then
+  _ok "policy pass writes ${ctx}=success on the head SHA as the App"
+else
+  _bad "record pass: rc=${rc} recorded='${recorded}' reason='${reason}' calls=$(<"${STUB_DIR}/calls.log")"
+fi
+record blocked
+if [[ "${rc}" -eq 0 && -z "${recorded}" && -z "${reason}" ]] \
+  && _called "statuses/${sha} --method POST --silent -f state=failure -f context=${ctx}"; then
+  _ok "policy block writes failure, so it replaces an older pass on the same SHA"
+else
+  _bad "record block: rc=${rc} recorded='${recorded}' reason='${reason}' calls=$(<"${STUB_DIR}/calls.log")"
+fi
+TOKEN="" record gate
+if [[ "${rc}" -eq 0 && -z "${recorded}" && "${reason}" == merge-failed && ! -s "${STUB_DIR}/calls.log" ]] \
+  && grep -qF "Commit statuses: Read and write" <<<"${out}"; then
+  _ok "no status token -> merge-failed, never a silent pass"
+else
+  _bad "record no token: rc=${rc} recorded='${recorded}' reason='${reason}' out=${out}"
+fi
+STATUS_FAIL=1 record gate
+if [[ "${rc}" -eq 0 && -z "${recorded}" && "${reason}" == merge-failed ]]; then
+  _ok "status write refused -> merge-failed"
+else
+  _bad "record refused: rc=${rc} recorded='${recorded}' reason='${reason}' out=${out}"
+fi
+STATUS_FAIL=1 record blocked
+if [[ "${rc}" -eq 0 && "${lost}" == true && -z "${reason}" ]]; then
+  _ok "block status write refused -> lost_block, so the job fails after labeling"
+else
+  _bad "lost block: rc=${rc} lost='${lost}' reason='${reason}' out=${out}"
+fi
+# Wiring: the label step still runs for that block, and the red step comes after it.
+fail_if="$(_yq "${steps_q}[] | select(.name == \"Fail on a lost block status\") | .if")"
+fail_run="$(_step 'Fail on a lost block status')"
+i_label="$(idx 'Label blocked PR')"; i_fail="$(idx 'Fail on a lost block status')"
+label_if="$(_yq "${steps_q}[] | select(.name == \"Label blocked PR\") | .if")"
+if [[ "${fail_if}" == "steps.record.outputs.lost_block == 'true'" && "${fail_run}" == *"exit 1"* \
+  && "${i_fail}" =~ ^[0-9]+$ && "${i_label}" =~ ^[0-9]+$ && i_fail -gt i_label \
+  && "${label_if}" == *"steps.policy.outputs.decision == 'blocked'"* ]]; then
+  _ok "a lost block status: labeled first, then the job fails red"
+else
+  _bad "lost-block wiring: if='${fail_if}' label=${i_label} fail=${i_fail}"
+fi
+# A pass clears blocked labels from earlier runs before evaluate looks.
+clear_sh="$(_step 'Clear blocked labels after a policy pass')"
+_fixture
+printf '%s\n' dependencies dependabot-blocked dependabot-blocked:red-check >"${STUB_DIR}/labels"
+rc=0
+out="$(PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out" GH_TOKEN=ambient \
+  PR_URL=https://github.com/acme/site/pull/7 bash -c "${clear_sh}" 2>&1)" || rc=$?
+if [[ "${rc}" -eq 0 && "$(_out recorded)" == true ]] \
+  && _called "pr edit https://github.com/acme/site/pull/7 --remove-label dependabot-blocked,dependabot-blocked:red-check [token=ambient]" \
+  && [[ "$(_yq '.jobs.auto-merge.outputs.recorded')" == "\${{ steps.clear.outputs.recorded }}" ]]; then
+  _ok "policy pass clears stale blocked labels, then hands over to evaluate"
+else
+  _bad "clear: rc=${rc} out=$(<"${STUB_DIR}/out") calls=$(<"${STUB_DIR}/calls.log")"
+fi
+
+# Event run: find the PR and its policy pass.
+_pr() { # _pr N LOGIN STATE HEAD [BASE_REPO [LABELS]]: LABELS comma-separated
+  jq -n --argjson n "$1" --arg l "$2" --arg s "$3" --arg h "$4" --arg b "${5:-acme/site}" --arg lb "${6-}" \
+    '{number: $n, user: {login: $l}, state: $s, head: {sha: $h}, base: {ref: "main", repo: {full_name: $b}},
+      html_url: "https://github.com/acme/site/pull/\($n)",
+      labels: ($lb | split(",") | map(select(length > 0) | {name: .}))}' >"${STUB_DIR}/pr.$1.json"
+}
+_statuses() { # _statuses FILE (CONTEXT STATE LOGIN TYPE)...: a statuses list, newest first
+  local f="$1" all="[]"; shift
+  while (($# >= 4)); do
+    all="$(jq -c --arg c "$1" --arg s "$2" --arg l "$3" --arg t "$4" \
+      '. + [{context: $c, state: $s, creator: {login: $l, type: $t}}]' <<<"${all}")"
+    shift 4
+  done
+  printf '%s\n' "${all}" >"${STUB_DIR}/${f}"
+}
+app_bot="dependabot-merge-swm[bot]"
+_event_fixture() { # an open Dependabot PR 7 at ${sha} with an App-written pass
+  _fixture
+  _pr 7 "dependabot[bot]" open "${sha}"
+  _statuses statuses.json "${ctx}" success "${app_bot}" Bot
+}
+find_pr() { # Env: TOKEN, EV_SHA, EV_PR, EV_PRS, SLUG
+  rc=0
+  out="$(PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out" GH_TOKEN="${TOKEN-checks-token}" \
+    REPO=acme/site HEAD_SHA="${EV_SHA-${sha}}" EVENT_PR="${EV_PR-}" RUN_PRS="${EV_PRS-[7]}" \
+    APP_SLUG="${SLUG-dependabot-merge-swm}" POLICY_CONTEXT="${ctx}" bash -c "${find_sh}" 2>&1)" || rc=$?
+  result="$(_out decision)"
+}
+_expect_find() { # label expected-decision [notice-substring]
+  if [[ "${rc}" -eq 0 && "${result}" == "$2" ]] && grep -qF -- "${3-}" <<<"${out}"; then
+    _ok "$1"
+  else
+    _bad "$1: rc=${rc} decision='${result}' out=${out}"
+  fi
+}
+
+_event_fixture
+find_pr
+_expect_find "open Dependabot PR at the event SHA with an App-written pass -> evaluate" evaluate
+if [[ "$(_out pr_url)" == https://github.com/acme/site/pull/7 && "$(_out head_sha)" == "${sha}" \
+  && "$(_out base_ref)" == main ]] && _called "api repos/acme/site/commits/${sha}/statuses?per_page=100 --paginate"; then
+  _ok "evaluate gets the PR, base and head from the API; statuses are read for the event SHA"
+else
+  _bad "find outputs: $(<"${STUB_DIR}/out") calls=$(<"${STUB_DIR}/calls.log")"
+fi
+_event_fixture; _statuses statuses.json
+find_pr
+_expect_find "no policy status -> skip quietly" skip "no ${ctx} pass by ${app_bot}"
+_event_fixture; _statuses statuses.json; _statuses "statuses.${other_sha}.json" "${ctx}" success "${app_bot}" Bot
+find_pr
+_expect_find "policy pass only on another SHA -> skip" skip "(newest: none)"
+_event_fixture; _statuses statuses.json "${ctx}" success "github-actions[bot]" Bot
+find_pr
+_expect_find "policy status not written by the App -> skip" skip "no ${ctx} pass by ${app_bot}"
+_event_fixture; _statuses statuses.json "${ctx}" success "${app_bot}" User
+find_pr
+_expect_find "App login on a non-Bot creator -> skip" skip "(newest: none)"
+_event_fixture; _statuses statuses.json "${ctx}" failure "${app_bot}" Bot "${ctx}" success "${app_bot}" Bot
+find_pr
+_expect_find "newest App status is a block -> skip, an older pass does not count" skip "(newest: failure)"
+_event_fixture; _statuses statuses.json "${ctx}" success mallory User "${ctx}" failure "${app_bot}" Bot
+find_pr
+_expect_find "a newer pass by another account cannot replace the App's block" skip "(newest: failure)"
+_event_fixture; _statuses statuses.json "${ctx}" pending "${app_bot}" Bot
+find_pr
+_expect_find "App status not success -> skip" skip "(newest: pending)"
+_event_fixture; _pr 7 "dependabot[bot]" open "${sha}" acme/site "dependencies,dependabot-blocked,dependabot-blocked:downgrade"
+find_pr
+_expect_find "App-written pass plus a blocked label -> refuse (fail closed)" skip \
+  "carries dependabot-blocked,dependabot-blocked:downgrade"
+_event_fixture; _pr 7 "dependabot[bot]" open "${sha}" acme/site "dependencies"
+find_pr
+_expect_find "unrelated labels do not block" evaluate
+_event_fixture; _pr 7 "dependabot[bot]" open "${other_sha}"
+find_pr
+_expect_find "PR head moved past the event SHA -> skip, superseded never merges" skip "the event for the new head decides"
+_event_fixture; _pr 7 "mallory" open "${sha}"
+find_pr
+_expect_find "PR not opened by Dependabot -> skip" skip "not dependabot[bot]"
+_event_fixture; _pr 7 "dependabot[bot]" closed "${sha}"
+find_pr
+_expect_find "PR already merged or closed -> skip (a second event after the merge does nothing)" skip "PR #7 is closed"
+if ! grep -qF "statuses" "${STUB_DIR}/calls.log"; then _ok "a closed PR stops before the status read"; else _bad "calls: $(<"${STUB_DIR}/calls.log")"; fi
+_event_fixture; _pr 7 "dependabot[bot]" open "${sha}" evil/fork
+find_pr
+_expect_find "PR into another repository -> skip" skip "targets 'evil/fork'"
+_event_fixture; printf '%s\n' '[{"number": 7}]' >"${STUB_DIR}/commit-pulls.json"
+EV_PRS="[]" find_pr
+_expect_find "empty workflow_run.pull_requests -> PR found from the commit" evaluate
+if _called "api repos/acme/site/commits/${sha}/pulls"; then _ok "fallback asks which PRs hold the commit"; else _bad "no fallback: $(<"${STUB_DIR}/calls.log")"; fi
+_event_fixture; _pr 9 "dependabot[bot]" open "${sha}"
+EV_PR=9 EV_PRS="null" find_pr
+if [[ "${result}" == evaluate && "$(_out pr_url)" == https://github.com/acme/site/pull/9 ]]; then
+  _ok "pull_request_target path uses the event's PR number"
+else
+  _bad "event PR: decision='${result}' out=${out}"
+fi
+_event_fixture
+TOKEN="" find_pr
+_expect_find "no App token -> skip with a warning, no reads" skip "no App token"
+if [[ ! -s "${STUB_DIR}/calls.log" ]]; then _ok "no gh call without the App token"; else _bad "calls: $(<"${STUB_DIR}/calls.log")"; fi
+_event_fixture
+SLUG="" find_pr
+_expect_find "no app-slug -> skip: the status author cannot be checked" skip
+_event_fixture
+EV_SHA="main" find_pr
+_expect_find "event head is not a commit SHA -> skip" skip "names no head commit"
+
+# Event run: one look at the checks.
+once() { # Env: SANITY, PROOF, READS_N
+  rc=0
+  out="$(PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out" \
+    PR_URL=https://github.com/acme/site/pull/7 HEAD_SHA="${sha}" REPO=acme/site BASE_REF=main \
+    PROOF_RUN_ID="${PROOF-99}" SELF_WORKFLOW="Dependabot Auto-Merge" SANITY_CHECKS="${SANITY-build}" \
+    GH_TOKEN=checks-token POLICY_CONTEXT="${ctx}" SETTLE_SECONDS=0 POLL_SECONDS=0 READS="${READS_N-4}" \
+    bash -c "${once_sh}" 2>&1)" || rc=$?
+  result="$(_out gate)"; reason="$(_out reason)"
+  polls="$(cat "${STUB_DIR}/checks.count" 2>/dev/null || echo 0)"
+}
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|pass" "${ctx}|pass"
+once
+_expect_gate "event: every check green -> pass after the settle and two identical reads" pass "" "All 1 other checks"
+if [[ "${polls}" -eq 3 ]]; then _ok "event: first look, then two identical reads"; else _bad "event pass after ${polls} reads"; fi
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|pending" "standards|pass"
+once
+_expect_gate "event: a check still running -> wait quietly, no label" wait "" "1 of 2 checks still running"
+if [[ "${polls}" -eq 1 ]]; then _ok "event: a running check costs one read, no settle"; else _bad "pending read ${polls} times"; fi
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|fail" "standards|pass"
+once
+_expect_gate "event: failed check -> red-check label" blocked red-check "build"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|fail"
+printf '%s\n' "build" >"${STUB_DIR}/main-runs"
+once
+_expect_gate "event: failure also red on main -> main-red" blocked main-red "build"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "${ctx}|pass"
+once
+_expect_gate "event: the policy status alone is not a passing check -> wait" wait "" "0 of 0 checks"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|skipping" "${ctx}|pass"
+once
+_expect_gate "event: policy status does not count as a pass -> no-checks" blocked no-checks "all 1 other checks were skipped"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|pass"
+PROOF=555 once
+_expect_gate "event: triggering run not in the PR's checks -> cannot-evaluate" blocked cannot-evaluate "do not show run 555"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|pass"
+PROOF="${run_id}" once
+_expect_gate "event: on pull_request_target this run's own check is the proof" pass ""
+_fixture; echo "${other_sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|pass"
+once
+_expect_gate "event: head moved -> superseded, no merge" superseded "" "the event for the new head decides"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "standards|pass"
+SANITY="build" once
+_expect_gate "event: all finished, sanity check never passed -> labeled at once" blocked no-sanity-check "build"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+for n in 1 2 3 4 5 6; do _checks "${n}" self "build|pass" "late-${n}|pass"; done
+once
+_expect_gate "event: checks keep changing -> wait, never a pass on an unstable list" wait "" "kept changing across 4 reads"
+_fixture; : >"${STUB_DIR}/head"
+_checks 1 self "build|pass"
+once
+_expect_gate "event: unreadable head -> cannot-evaluate" blocked cannot-evaluate "could not read the PR head"
+# Both the block status and the label write failed: the red policy job alone stops the merge.
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 "dependabot-auto-merge / auto-merge|fail|Dependabot Auto-Merge" "build|pass"
+once
+_expect_gate "event: a red gate job on this head -> refused, no merge, no label" refused "" "re-run the policy run"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 "dependabot-auto-merge / evaluate|cancel|Dependabot Auto-Merge" self "build|pass"
+once
+_expect_gate "event: a cancelled evaluate job (concurrency) does not refuse" pass ""
+
+# Two events for one PR, run in turn: the second finds the PR closed. One merge, head pinned.
+evaluate_merge_sh="$(_estep 'Approve and merge')"
+_event_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 self "build|pass"
+find_pr; first_find="${result}"
+once; first_gate="${result}"
+if [[ "${first_find}" == evaluate && "${first_gate}" == pass ]]; then
+  PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out2" PR_URL="$(_out pr_url)" \
+    HEAD_SHA="$(_out head_sha)" GH_TOKEN=ambient APP_TOKEN=app-token MERGE_ATTEMPTS=3 MERGE_PAUSE_SECONDS=0 \
+    bash -c "${evaluate_merge_sh}" >/dev/null 2>&1 || true
+fi
+_pr 7 "dependabot[bot]" closed "${sha}"
+: >"${STUB_DIR}/out"
+find_pr
+merges="$(grep -c '^pr merge ' "${STUB_DIR}/calls.log" || true)"
+pinned="$(grep -c "^pr merge --squash --delete-branch --match-head-commit ${sha} .*\[token=app-token\]" "${STUB_DIR}/calls.log" || true)"
+if [[ "${result}" == skip && "${merges}" -eq 1 && "${pinned}" -eq 1 ]]; then
+  _ok "two events for one PR -> one merge, pinned to the head, as the App"
+else
+  _bad "two events: first=${first_find}/${first_gate} second=${result} merges=${merges} pinned=${pinned}"
+fi
+
+# Event mode wiring.
+ejob='.jobs.evaluate'
+for name in "Approve and merge" "Label blocked PR"; do
+  a="$(yq ".jobs.auto-merge.steps[] | select(.name == \"${name}\") | .run" "${wf}")"
+  b="$(_estep "${name}")"
+  if [[ -n "${a}" && "${a}" == "${b}" ]]; then
+    _ok "evaluate's '${name}' run block is byte-identical to auto-merge's"
+  else
+    _bad "'${name}' differs between the two jobs"
+  fi
+done
+e_merge_env="$(_yq "${ejob}.steps[] | select(.name == \"Approve and merge\") | .env | to_entries | map(.key + \"=\" + .value) | join(\" \")")"
+if [[ "${e_merge_env}" == *"HEAD_SHA=\${{ steps.find.outputs.head_sha }}"* \
+  && "${e_merge_env}" == *"PR_URL=\${{ steps.find.outputs.pr_url }}"* \
+  && "${e_merge_env}" == *"APP_TOKEN=\${{ steps.app-token.outputs.token }}"* ]]; then
+  _ok "event merge pins the head the Find step checked, as the App"
+else
+  _bad "evaluate merge env: ${e_merge_env}"
+fi
+e_secret_steps="$(_yq "[${ejob}.steps[] | select(tostring | test(\"secrets\\.MERGE_APP\")) | .name] | join(\",\")")"
+if [[ "${e_secret_steps}" == "Mint App token for check reads,Mint merge App token" ]]; then
+  _ok "evaluate: only the two token steps read the App secrets"
+else
+  _bad "evaluate steps reading App secrets: ${e_secret_steps}"
+fi
+group="$(_yq "${ejob}.concurrency.group")"
+cancel="$(_yq "${ejob}.concurrency.cancel-in-progress")"
+if [[ "${group}" == *"github.event.pull_request.head.sha"* && "${group}" == *"github.event.workflow_run.head_sha"* \
+  && "${group}" != *"number"* && "${cancel}" == false ]]; then
+  _ok "evaluate runs one at a time per head SHA and never cancels a running merge"
+else
+  _bad "concurrency: group='${group}' cancel='${cancel}'"
+fi
+e_if="$(_yq "${ejob}.if")"
+if [[ "${e_if}" == *"inputs.mode == 'event'"* && "${e_if}" == *"needs.auto-merge.outputs.recorded == 'true'"* \
+  && "${e_if}" == *"github.event_name == 'workflow_run'"* && "${e_if}" != *"github.actor"* \
+  && "${e_if}" != *"workflow_run.event =="* ]]; then
+  _ok "evaluate runs only in event mode, after a recorded pass or on workflow_run, never on github.actor"
+else
+  _bad "evaluate if: ${e_if}"
+fi
+mode_default="$(_yq '.on.workflow_call.inputs.mode.default')"
+runner_default="$(_yq '.on.workflow_call.inputs.runner.default')"
+am_runs_on="$(_yq '.jobs.auto-merge.runs-on')"
+if [[ "${mode_default}" == poll && "${runner_default}" == ubuntu-latest \
+  && "${am_runs_on}" == "\${{ inputs.mode == 'event' && inputs.runner || 'ubuntu-latest' }}" \
+  && "$(_yq "${ejob}.runs-on")" == "\${{ inputs.runner }}" ]]; then
+  _ok "default: poll mode on ubuntu-latest; only event mode takes the runner input"
+else
+  _bad "defaults: mode=${mode_default} runner=${runner_default} runs-on=${am_runs_on}"
+fi
+default_ok=1
+for name in "Mint App token for check reads" "Wait for all checks"; do
+  [[ "$(_yq "${steps_q}[] | select(.name == \"${name}\") | .if")" == *"inputs.mode != 'event'"* ]] || default_ok=0
+done
+for name in "Mint App token for the policy status" "Record policy result"; do
+  [[ "$(_yq "${steps_q}[] | select(.name == \"${name}\") | .if")" == *"inputs.mode == 'event'"* ]] || default_ok=0
+done
+if ((default_ok)); then
+  _ok "default: the poll runs unless mode is event; the status steps run only in event mode"
+else
+  _bad "mode guards on auto-merge steps"
+fi
+checkouts="$(_yq '[.jobs[].steps[] | .uses // "" | select(test("actions/checkout"))] | length')"
+guard="$(yq '.jobs.guard-no-checkout.steps[] | select(.run != null) | .run' "${here}/../.github/workflows/self-review.yml")"
+if [[ "${checkouts}" == 0 && "${guard}" == *".github/workflows/dependabot-auto-merge.yml"* \
+  && "$(grep -v '^\s*#' "${wf}" | grep -cE 'uses:\s*actions/checkout' || true)" == 0 ]]; then
+  _ok "no job checks out code; guard-no-checkout greps the whole file, evaluate included"
+else
+  _bad "checkout: steps=${checkouts}"
+fi
+injected="$(_yq '[.jobs[].steps[] | .run // "" | select(test("[$][{][{]"))] | length')"
+if [[ "${injected}" == 0 ]]; then
+  _ok "no run: block interpolates an expression; event fields arrive through env"
+else
+  _bad "${injected} run blocks contain \${{ }}"
 fi
 
 echo "${pass} passed, ${fail} failed"

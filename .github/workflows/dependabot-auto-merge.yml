@@ -49,11 +49,14 @@ name: Dependabot Auto-Merge
 #
 # Never `secrets: inherit` (see above).
 #
+# Event mode (v3.4, `mode: event`): no runner waits for checks. See README "Event mode".
+#
 # Tags: dependabot-auto-merge/vX.Y.Z. Never cut the dash form; see README "Versioning".
 #
 # v3 checks gate; v3.1 App merge; v3.2 no downgrades; v3.3 first-party labels.
 # v3.3.1: the read token gets actions: read, so private repos can read checks.
 # v3.3.2: only workflow and action.yml files need a readable diff, not lockfiles.
+# v3.4: event mode (opt in).
 
 on:
   workflow_call:
@@ -84,6 +87,24 @@ on:
         type: boolean
         required: false
         default: false
+      mode:
+        description: >-
+          'poll' (default): the pull_request_target run waits up to 55
+          minutes for the checks. 'event': it records the policy result as
+          a commit status and does not wait; the caller's workflow_run
+          trigger evaluates again when each CI workflow completes. Any
+          other value means 'poll'. See README "Event mode".
+        type: string
+        required: false
+        default: 'poll'
+      runner:
+        description: >-
+          runs-on label for both jobs in event mode. Ignored in poll mode,
+          which always runs on ubuntu-latest. A repository where any account
+          other than the owner can push keeps ubuntu-latest (decision D8).
+        type: string
+        required: false
+        default: 'ubuntu-latest'
     secrets:
       # Not required, so a caller without them still runs: its PRs are
       # labeled dependabot-blocked:merge-failed instead of a red run (#87).
@@ -104,12 +125,15 @@ jobs:
     # the way github.actor is (github.actor tracks the last committer on the
     # ref, which a human pushing to an existing Dependabot PR can spoof).
     if: github.event.pull_request.user.login == 'dependabot[bot]'
-    runs-on: ubuntu-latest
+    # Poll mode never takes the caller's runner: two 55-minute waits could hold a two-slot pool.
+    runs-on: ${{ inputs.mode == 'event' && inputs.runner || 'ubuntu-latest' }}
     # Bounds the gate's wait (55 min deadline, settle included) with room to label.
     timeout-minutes: 70
     permissions:
       contents: write
       pull-requests: write
+    outputs:
+      recorded: ${{ steps.record.outputs.recorded }}
 
     steps:
       - name: Verify caller permissions
@@ -331,10 +355,62 @@ jobs:
           echo "decision=gate" >> "$GITHUB_OUTPUT"
           echo "::notice::$kind ($DEP_NAMES: $PREV_VERSION -> $NEW_VERSION); merging after every check passes"
 
+      # Event mode: the App writes the policy result on the head SHA. A block replaces an older pass.
+      - name: Mint App token for the policy status
+        id: status-token
+        if: >-
+          inputs.mode == 'event'
+          && (steps.policy.outputs.decision == 'gate' || steps.policy.outputs.decision == 'blocked')
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-statuses: write
+
+      - name: Record policy result
+        id: record
+        if: >-
+          inputs.mode == 'event'
+          && (steps.policy.outputs.decision == 'gate' || steps.policy.outputs.decision == 'blocked')
+        env:
+          GH_TOKEN: ${{ steps.status-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DECISION: ${{ steps.policy.outputs.decision }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          POLICY_CONTEXT: dependabot-gate/policy
+        run: |
+          set -uo pipefail
+          state=failure
+          desc="Blocked by the Dependabot gate policy; see the labels"
+          if [ "$DECISION" = gate ]; then
+            state=success
+            desc="Passed the Dependabot gate policy"
+          fi
+          # Without the status no event run can merge, so a lost pass is labeled.
+          lost() {
+            echo "::warning::$1 The merge App needs Commit statuses: Read and write."
+            if [ "$state" = success ]; then echo "reason=merge-failed" >> "$GITHUB_OUTPUT"; fi
+            exit 0
+          }
+          if [ -z "${GH_TOKEN:-}" ]; then
+            lost "No App token to write the policy status."
+          fi
+          if ! gh api "repos/${REPO}/statuses/${HEAD_SHA}" --method POST --silent \
+              -f "state=${state}" -f "context=${POLICY_CONTEXT}" \
+              -f "description=${desc}" -f "target_url=${RUN_URL}"; then
+            lost "Could not write the ${POLICY_CONTEXT} status on ${HEAD_SHA}."
+          fi
+          if [ "$state" = success ]; then echo "recorded=true" >> "$GITHUB_OUTPUT"; fi
+          echo "::notice::Recorded ${POLICY_CONTEXT}=${state} on ${HEAD_SHA}"
+
       # GITHUB_TOKEN cannot read private-repo check runs. Read-only, this repo; failure: merge-failed (#87).
       - name: Mint App token for check reads
         id: read-token
-        if: steps.policy.outputs.decision == 'gate'
+        if: steps.policy.outputs.decision == 'gate' && inputs.mode != 'event'
         continue-on-error: true
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -352,7 +428,7 @@ jobs:
       # Every exit is gate=pass|blocked|superseded, never red (#87).
       - name: Wait for all checks
         id: gate
-        if: steps.policy.outputs.decision == 'gate'
+        if: steps.policy.outputs.decision == 'gate' && inputs.mode != 'event'
         env:
           # The App token lives 1 hour: WAIT_SECONDS (settle included) stays 5 min under it.
           GH_TOKEN: ${{ steps.read-token.outputs.token }}
@@ -565,13 +641,372 @@ jobs:
       - name: Label blocked PR
         if: >-
           steps.policy.outputs.decision == 'blocked'
+          || steps.record.outputs.reason == 'merge-failed'
           || steps.gate.outputs.gate == 'blocked'
           || steps.merge.outputs.reason == 'merge-failed'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-          REASON: ${{ steps.merge.outputs.reason || steps.gate.outputs.reason || steps.policy.outputs.reason }}
+          REASON: >-
+            ${{ steps.merge.outputs.reason || steps.record.outputs.reason
+            || steps.gate.outputs.reason || steps.policy.outputs.reason }}
+        run: |
+          set -uo pipefail
+          case "${REASON:-}" in
+            red-check|main-red|timeout|no-checks|no-sanity-check|cannot-evaluate|merge-failed|downgrade|first-party-pin) ;;
+            *) REASON=cannot-evaluate ;;
+          esac
+          want="dependabot-blocked:${REASON}"
+          for label in dependabot-blocked "$want"; do
+            gh label create "$label" --color D93F0B --force \
+              --description "Dependabot auto-merge did not merge this PR; see the workflow run" >/dev/null \
+              || echo "::warning::Could not create label $label"
+          done
+          # Drop a reason label left by an earlier run for another reason.
+          stale=$(gh pr view "$PR_URL" --json labels --jq '.labels[].name' 2>/dev/null \
+            | grep '^dependabot-blocked:' | grep -vxF "$want" | paste -sd, - || true)
+          args=(--add-label "dependabot-blocked,${want}")
+          if [ -n "$stale" ]; then args+=(--remove-label "$stale"); fi
+          gh pr edit "$PR_URL" "${args[@]}" >/dev/null \
+            || echo "::warning::Could not label the PR ${want}"
+          echo "::notice::Labeled ${want}"
+
+  # Event mode only (v3.4). Holds a runner for minutes, never for the whole CI run.
+  evaluate:
+    needs: auto-merge
+    # !cancelled(): workflow_run skips auto-merge. The branch filter saves runners; Find decides trust.
+    if: >-
+      !cancelled() && inputs.mode == 'event'
+      && ((github.event_name == 'pull_request_target' && needs.auto-merge.outputs.recorded == 'true')
+      || (github.event_name == 'workflow_run'
+      && startsWith(github.event.workflow_run.head_branch, 'dependabot')))
+    runs-on: ${{ inputs.runner }}
+    # Settle, at most 4 reads 30 s apart, and the merge retries.
+    timeout-minutes: 15
+    # Per head SHA: a pending job is replaced by a newer one, so an old head must not share the group.
+    concurrency:
+      group: >-
+        dependabot-gate-${{ github.repository }}-${{ github.event.pull_request.head.sha
+        || github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      # Same scope as the poll's read token; app-slug names the App whose status is trusted.
+      - name: Mint App token for check reads
+        id: read-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-checks: read
+          permission-statuses: read
+          permission-pull-requests: read
+          permission-contents: read
+          permission-actions: read
+
+      # PR, author, state and head come from the API. Refusals are quiet; the policy run labels blocks.
+      - name: Find the PR and its policy pass
+        id: find
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          RUN_PRS: ${{ toJSON(github.event.workflow_run.pull_requests.*.number) }}
+          APP_SLUG: ${{ steps.read-token.outputs.app-slug }}
+          POLICY_CONTEXT: dependabot-gate/policy
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "decision=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice::Not evaluated: $1"
+            exit 0
+          }
+          if [ -z "${GH_TOKEN:-}" ] || [ -z "${APP_SLUG:-}" ]; then
+            echo "::warning::No App token to read the PR. Pass MERGE_APP_CLIENT_ID and MERGE_APP_PRIVATE_KEY," \
+              "and install the dependabot-merge-swm App on this repository."
+            skip "no App token"
+          fi
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            skip "the event names no head commit"
+          fi
+          if [[ "${EVENT_PR:-}" =~ ^[0-9]+$ ]]; then
+            prs="$EVENT_PR"
+          else
+            prs=$(printf '%s' "${RUN_PRS:-}" | jq -r 'if type == "array" then .[] else empty end' 2>/dev/null || true)
+          fi
+          if [ -z "$prs" ]; then
+            # workflow_run.pull_requests can be empty; ask which PRs have this commit.
+            prs=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" 2>/dev/null \
+              | jq -r 'if type == "array" then .[].number else empty end' 2>/dev/null || true)
+          fi
+          pr_url=""
+          for n in $prs; do
+            [[ "$n" =~ ^[0-9]+$ ]] || continue
+            if ! pr=$(gh api "repos/${REPO}/pulls/${n}" 2>/dev/null); then
+              echo "::warning::Could not read PR #${n}"
+              continue
+            fi
+            # \u001f, not a tab: read collapses empty tab fields.
+            if ! fields=$(printf '%s' "$pr" | jq -er '[.user.login, .state, .head.sha, .base.repo.full_name,
+                .html_url, .base.ref] | map(. // "" | tostring) | join("\u001f")' 2>/dev/null); then
+              echo "::warning::PR #${n} is not readable JSON"
+              continue
+            fi
+            IFS=$'\037' read -r login state head base_repo url base_ref <<< "$fields"
+            if [ "$login" != "dependabot[bot]" ]; then
+              echo "::notice::PR #${n} was opened by '${login}', not dependabot[bot]"
+              continue
+            fi
+            if [ "$base_repo" != "$REPO" ]; then
+              echo "::notice::PR #${n} targets '${base_repo}', not ${REPO}"
+              continue
+            fi
+            if [ "$state" != open ]; then
+              echo "::notice::PR #${n} is ${state}"
+              continue
+            fi
+            if [ "$head" != "$HEAD_SHA" ]; then
+              echo "::notice::PR #${n} head is now '${head}', not ${HEAD_SHA}; the event for the new head decides"
+              continue
+            fi
+            pr_url="$url"
+            break
+          done
+          if [ -z "$pr_url" ]; then
+            skip "no open Dependabot PR in ${REPO} has head ${HEAD_SHA}"
+          fi
+          # The trust anchor: the newest policy status on this SHA that the merge App wrote.
+          # Anyone with statuses: write can add the context, but only this App's key makes it creator.
+          who="${APP_SLUG}[bot]"
+          if ! statuses=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/statuses?per_page=100" --paginate 2>/dev/null) \
+            || ! policy=$(printf '%s' "$statuses" | jq -sre --arg c "$POLICY_CONTEXT" --arg who "$who" '
+                if all(.[]; type == "array") then add else error("not arrays") end
+                | map(select(.context == $c and .creator.login == $who and .creator.type == "Bot"))
+                | (first // {}) | .state // "none"' 2>/dev/null); then
+            skip "could not read the commit statuses of ${HEAD_SHA}"
+          fi
+          if [ "$policy" != success ]; then
+            skip "no ${POLICY_CONTEXT} pass by ${who} on ${HEAD_SHA} (newest: ${policy})"
+          fi
+          {
+            echo "decision=evaluate"
+            echo "pr_url=${pr_url}"
+            echo "base_ref=${base_ref}"
+            echo "head_sha=${HEAD_SHA}"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::Evaluating ${pr_url} at ${HEAD_SHA}"
+
+      # One look, never a wait: pending exits quietly and a later event decides.
+      # Every exit is gate=pass|blocked|wait|superseded, never red (#87).
+      - name: Evaluate checks once
+        id: gate
+        if: steps.find.outputs.decision == 'evaluate'
+        env:
+          GH_TOKEN: ${{ steps.read-token.outputs.token }}
+          PR_URL: ${{ steps.find.outputs.pr_url }}
+          HEAD_SHA: ${{ steps.find.outputs.head_sha }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ steps.find.outputs.base_ref }}
+          # The run whose check proves the token reads this PR's checks:
+          # the CI run that sent the event, or this run on pull_request_target.
+          PROOF_RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
+          SELF_WORKFLOW: ${{ github.workflow }}
+          SANITY_CHECKS: ${{ inputs.sanity_checks }}
+          POLICY_CONTEXT: dependabot-gate/policy
+          SETTLE_SECONDS: '120'
+          POLL_SECONDS: '30'
+          READS: '4'
+        run: |
+          set -euo pipefail
+          stop() { # stop GATE REASON MESSAGE
+            echo "gate=$1" >> "$GITHUB_OUTPUT"
+            if [ -n "$2" ]; then echo "reason=$2" >> "$GITHUB_OUTPUT"; fi
+            echo "::notice::Not merged: $3"
+            exit 0
+          }
+          # Names of failing checks on the base branch head, one per line.
+          main_failing() {
+            local runs statuses
+            runs=$(gh api "repos/${REPO}/commits/${BASE_REF}/check-runs?per_page=100" --jq '.check_runs[]
+              | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")
+              | .name') || return 1
+            statuses=$(gh api "repos/${REPO}/commits/${BASE_REF}/status" --jq '.statuses[]
+              | select(.state == "failure" or .state == "error") | .context') || return 1
+            printf '%s\n%s\n' "$runs" "$statuses"
+          }
+          sanity=$(printf '%s' "$SANITY_CHECKS" \
+            | jq -Rsc '[splits("[,\n]")] | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+          checks_err=$(mktemp)
+          # Sets the summary fields; stops on a moved head, a failure, or a check still running.
+          read_checks() {
+            head=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid 2>/dev/null || true)
+            if [ -z "$head" ]; then
+              stop blocked cannot-evaluate "could not read the PR head"
+            fi
+            if [ "$head" != "$HEAD_SHA" ]; then
+              stop superseded "" "PR head is now '$head', not $HEAD_SHA; the event for the new head decides"
+            fi
+            json=$(gh pr checks "$PR_URL" --json name,workflow,bucket,link 2>"$checks_err" || true)
+            # Not counted: this workflow's own checks, and the policy status (a status shows as a check).
+            if ! summary=$(printf '%s' "$json" | jq -er \
+                --arg run "/actions/runs/${PROOF_RUN_ID}/" --arg wf "$SELF_WORKFLOW" \
+                --arg policy "$POLICY_CONTEXT" --argjson sanity "$sanity" '
+                if type != "array" then error("not an array") else . end
+                | (map(select((.link // "") | contains($run))) | length) as $proof
+                | map(select((.workflow // "") != $wf) | select((.name // "") != $policy)) as $o
+                | ($o | map(select(.bucket == "fail" or .bucket == "cancel"))) as $bad
+                | [ $proof,
+                    ($o | length),
+                    ($o | map(select(.bucket as $b
+                          | ["pass", "skipping", "fail", "cancel"] | index($b) | not))
+                        | length),
+                    ($bad | length),
+                    ($o | map(select(.bucket == "pass")) | length),
+                    ($o | map("\(.name)=\(.bucket)") | sort | join("|")),
+                    ("m:" + ($sanity | map(. as $s | select(
+                        [$o[] | select(.bucket == "pass"
+                          and (.name == $s or (.name | startswith($s + " ("))))] | length == 0))
+                      | join("\u001f"))),
+                    ("b:" + ($bad | map(.name) | join("\u001f"))) ]
+                | @tsv'); then
+              stop blocked cannot-evaluate "could not read the PR's checks: $(head -c 300 "$checks_err" | tr '\n' ' ')"
+            fi
+            IFS=$'\t' read -r proof others pending bad passed sig missing bad_names <<< "$summary"
+            missing="${missing#m:}"
+            bad_names="${bad_names#b:}"
+            if [ "$proof" -eq 0 ]; then
+              # Seeing a known run proves the App token reads checks: the list is not a permission blank.
+              stop blocked cannot-evaluate "the PR's checks do not show run ${PROOF_RUN_ID} (App lacks checks: read?)"
+            fi
+            if [ "$bad" -gt 0 ]; then
+              reason=red-check
+              if main_list=$(main_failing); then
+                reason=main-red
+                while IFS= read -r name; do
+                  [ -z "$name" ] && continue
+                  grep -qxF -- "$name" <<< "$main_list" || reason=red-check
+                done < <(printf '%s\n' "$bad_names" | tr '\037' '\n')
+              fi
+              stop blocked "$reason" "failing or cancelled checks ($reason): ${bad_names//$'\037'/, }"
+            fi
+            if [ "$pending" -gt 0 ] || [ "$others" -eq 0 ]; then
+              stop wait "" "$pending of $others checks still running; a later event decides"
+            fi
+          }
+          # A first look costs no settle: most events arrive while other checks still run.
+          read_checks
+          # Netlify checks register late: settle, then need two identical finished reads.
+          sleep "$SETTLE_SECONDS"
+          last=""
+          i=0
+          while [ "$i" -lt "$READS" ]; do
+            read_checks
+            if [ "$sig" = "$last" ]; then
+              if [ "$passed" -eq 0 ]; then
+                stop blocked no-checks "all $others other checks were skipped; nothing proved this head works"
+              fi
+              # No deadline here: label now. A later event that sees it pass merges and clears the label.
+              if [ -n "$missing" ]; then
+                stop blocked no-sanity-check "sanity checks never passed: ${missing//$'\037'/, }"
+              fi
+              echo "gate=pass" >> "$GITHUB_OUTPUT"
+              echo "::notice::All $others other checks finished with no failure on $HEAD_SHA"
+              exit 0
+            fi
+            last="$sig"
+            i=$(( i + 1 ))
+            sleep "$POLL_SECONDS"
+          done
+          stop wait "" "the checks kept changing across $READS reads; a later event decides"
+
+      # Same as auto-merge's step; failure: merge-failed (#87).
+      - name: Mint merge App token
+        id: app-token
+        if: steps.gate.outputs.gate == 'pass'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      # The run: block is byte-identical to auto-merge's (a test checks); only the env differs.
+      - name: Approve and merge
+        id: merge
+        if: steps.gate.outputs.gate == 'pass'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ steps.find.outputs.pr_url }}
+          HEAD_SHA: ${{ steps.find.outputs.head_sha }}
+          MERGE_ATTEMPTS: '3'
+          MERGE_PAUSE_SECONDS: '30'
+        run: |
+          set -uo pipefail
+          # Approve as the App: a ruleset that requires a review rejects
+          # GITHUB_TOKEN ("not permitted to approve").
+          GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr review --approve "$PR_URL" \
+            || echo "::warning::Approval failed; continuing. A required review then blocks the merge."
+          # Clear labels an earlier run left; this head passed.
+          stale=$(gh pr view "$PR_URL" --json labels --jq '.labels[].name' 2>/dev/null \
+            | grep '^dependabot-blocked' | paste -sd, - || true)
+          if [ -n "$stale" ]; then
+            gh pr edit "$PR_URL" --remove-label "$stale" >/dev/null \
+              || echo "::warning::Could not remove labels: $stale"
+          fi
+          # No GITHUB_TOKEN fallback: its merge starts no push workflows on main.
+          if [ -z "${APP_TOKEN:-}" ]; then
+            echo "reason=merge-failed" >> "$GITHUB_OUTPUT"
+            echo "::warning::No merge App token. Pass MERGE_APP_CLIENT_ID and MERGE_APP_PRIVATE_KEY," \
+              "and install the dependabot-merge-swm App on this repository."
+            exit 0
+          fi
+          # Not --auto: it survives a rebase and then waits on required checks only.
+          # Retry only when another merge to the base won the race (#248). Every
+          # attempt keeps --match-head-commit, so a moved head never merges.
+          merge_err=$(mktemp)
+          attempt=1
+          while :; do
+            if GH_TOKEN="$APP_TOKEN" gh pr merge --squash --delete-branch \
+                --match-head-commit "$HEAD_SHA" "$PR_URL" 2>"$merge_err"; then
+              exit 0
+            fi
+            cat "$merge_err" >&2
+            if ! grep -qiE 'base branch (was |has been )?modified' "$merge_err"; then
+              echo "reason=merge-failed" >> "$GITHUB_OUTPUT"
+              echo "::warning::Merge failed — head moved, approval missing, or branch protection blocked it."
+              exit 0
+            fi
+            if [ "$attempt" -ge "$MERGE_ATTEMPTS" ]; then
+              echo "reason=merge-failed" >> "$GITHUB_OUTPUT"
+              echo "::warning::Merge failed: the base branch kept changing across $MERGE_ATTEMPTS attempts."
+              exit 0
+            fi
+            echo "::notice::Base branch was modified by another merge; retrying in ${MERGE_PAUSE_SECONDS}s."
+            sleep "$MERGE_PAUSE_SECONDS"
+            attempt=$(( attempt + 1 ))
+          done
+
+      # The run: block is byte-identical to auto-merge's (a test checks); only the env differs.
+      - name: Label blocked PR
+        if: steps.gate.outputs.gate == 'blocked' || steps.merge.outputs.reason == 'merge-failed'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ steps.find.outputs.pr_url }}
+          REASON: ${{ steps.merge.outputs.reason || steps.gate.outputs.reason }}
         run: |
           set -uo pipefail
           case "${REASON:-}" in

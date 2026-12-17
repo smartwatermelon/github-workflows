@@ -2,7 +2,7 @@
 # Stub gh: pr view prints head (or labels); pr checks prints checks.<n>.json
 # (last repeats) and exits 8 while pending, like gh. api prints the base
 # branch's failing names from main-runs / main-statuses (already --jq-filtered),
-# and the PR files API body from files.json.
+# and the PR files API body from files.json. Event mode routes: see below.
 # A file fail.<cmd>[-<sub>] in STUB_DIR (fail.api, fail.pr-merge) makes it exit 1.
 # merge.seq scripts pr merge per attempt (see below).
 # Each call is logged with the GH_TOKEN it ran under.
@@ -40,6 +40,23 @@ case "$1 ${2:-}" in
     ;;
   "api "*/pulls/*/files)
     cat "${STUB_DIR}/files.json"
+    ;;
+  # Event mode: statuses.json, commit-pulls.json, pr.<n>.json. A status POST only logs.
+  "api "*/commits/*/statuses*)
+    # statuses.<sha>.json when present, so a test can put a status on another commit.
+    s="${2%/statuses*}"; s="${s##*/}"
+    if [[ -f "${STUB_DIR}/statuses.${s}.json" ]]; then cat "${STUB_DIR}/statuses.${s}.json"; else cat "${STUB_DIR}/statuses.json"; fi
+    ;;
+  "api "*/commits/*/pulls)
+    cat "${STUB_DIR}/commit-pulls.json" 2>/dev/null || echo '[]'
+    ;;
+  "api "*/statuses/*)
+    if [[ -f "${STUB_DIR}/fail.status-post" ]]; then echo "stub gh: status POST refused" >&2; exit 1; fi
+    ;;
+  "api "*/pulls/*)
+    n="${2##*/}"
+    [[ -f "${STUB_DIR}/pr.${n}.json" ]] || { echo "stub gh: no PR ${n}" >&2; exit 1; }
+    cat "${STUB_DIR}/pr.${n}.json"
     ;;
   "pr merge")
     # merge.seq: one line per attempt, "ok" or the error gh prints; the last line repeats.

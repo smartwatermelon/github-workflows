@@ -173,6 +173,157 @@ gate covers the other risk, a bump that breaks the build.
   blocked, not passed as "all green".
 - The major/minor/group classification is logged, never used to decide.
 
+### Event mode (v3.4, opt in)
+
+The wait above holds a runner for up to 55 minutes. On private
+nightowlstudiollc repos those are paid hosted minutes. On the two-slot
+MIMOLETTE pool, two such waits would hold both slots while the PRs' own CI
+waits for a slot: a deadlock. In event mode no runner waits for checks
+(smartwatermelon/dev-env#352).
+
+A caller that does not pass `mode: event` keeps the wait above, on
+`ubuntu-latest`, as before.
+
+How it works:
+
+1. **Policy run** (`pull_request_target`). The same policy checks as
+   above. A blocked PR is labeled as before. Then the merge App writes the
+   result on the PR head SHA as the commit status `dependabot-gate/policy`.
+   A pass is `success` and a block is `failure`. Then the `evaluate` job
+   looks at the checks once.
+2. **Event run** (`workflow_run`, `types: [completed]`, for the caller's
+   CI workflows). Only the `evaluate` job runs. It reads the PR from the
+   API, not from the event. It goes on only when:
+   - `dependabot[bot]` opened the PR;
+   - the PR is open, into this repository;
+   - its head is still the event's SHA;
+   - the newest `dependabot-gate/policy` status on that SHA by the merge
+     App is `success`.
+
+   If any of these fails, it exits quietly.
+3. **One look at the checks.** A check still running: exit quietly, a later
+   event decides. A failed check: the same labels as above. Every check
+   finished: the same 120-second settle and two identical reads as above.
+   Then the same merge step runs as the App, with `--match-head-commit`.
+4. **One at a time.** `concurrency` is per head SHA, and a running
+   evaluation is never cancelled. GitHub keeps one waiting job per group
+   and cancels an older waiting one, so extra events show as cancelled
+   `evaluate` jobs. The newest one still runs. A second event for a merged
+   PR finds it closed and exits. The key is the SHA, not the PR number, so
+   a late event for an old head cannot replace the new head's evaluation.
+
+Differences from the wait:
+
+- With no deadline, there is no `timeout` label. A PR whose last check
+  never finishes stays unlabeled. The Dependabot digest still lists it.
+- `no-checks` and `no-sanity-check` are labeled as soon as every check has
+  finished and two reads agree. If a later event finds every check green,
+  it merges and removes the label.
+- With no other check at all, the run waits: it never labels `no-checks`.
+- The policy status shows in the PR's checks. The gate ignores it when it
+  counts checks. A blocked policy shows it red.
+- If the status cannot be written on a blocked re-run of the same SHA, an
+  older `success` stays. The PR is labeled for the block, but an event run
+  can still merge it.
+- Poll-mode callers see one more check, a skipped `evaluate` job.
+
+**The trust anchor is the App-written status.** The event run trusts only
+a `success` status on the exact head SHA. Its author must be the merge App:
+`<app-slug>[bot]`, type `Bot`. The slug comes from the token step. The
+statuses API records who wrote each status. Anyone with `statuses: write`
+can add a status with the same context. Only a token minted from the App's
+key has the App as author. A Dependabot PR's own CI gets no Actions
+secrets, so its code cannot mint that token. Never store the two App
+secrets as Dependabot secrets: that would give the PR's CI the key. A new commit on the PR has a
+new SHA and no status, so it waits for its own policy run.
+
+**Prerequisite.** The `dependabot-merge-swm` App needs **Commit statuses:
+Read and write** (it has Read-only today). Both organizations must accept
+the update. Without it, the policy run cannot write the status and labels
+the PR `dependabot-blocked:merge-failed`.
+
+**Runner.** `runner` sets `runs-on` for both event-mode jobs. It is
+ignored in poll mode. Decision D8: a repository where any account other
+than the owner can push never targets a MIMOLETTE pool. smartwatermelon
+repos and client sites keep the default `ubuntu-latest`. Private
+nightowlstudiollc callers pass `${{ vars.NOS_RUNNER || 'ubuntu-latest' }}`.
+
+The caller adds the `workflow_run` trigger, the `mode` and the `runner`.
+List every workflow that runs on pull requests by its `name:`. If an
+unlisted workflow finishes last, no event comes after it. Both triggers
+must be in the one caller file: the gate ignores checks from its own
+workflow name.
+
+```yaml
+name: Dependabot Auto-Merge
+
+on: # zizmor: ignore[dangerous-triggers] required to run from base branch; no PR code executed here
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_run:
+    # Every workflow that runs on pull requests, by its name: line.
+    workflows: [CI, Standards Check]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  dependabot-auto-merge:
+    uses: smartwatermelon/github-workflows/.github/workflows/dependabot-auto-merge.yml@dependabot-auto-merge/v3.4.0
+    with:
+      sanity_checks: 'tests'
+      mode: event
+      # Private nightowlstudiollc repos only (D8); everyone else leaves this out.
+      runner: ${{ vars.NOS_RUNNER || 'ubuntu-latest' }}
+    secrets: # these two by name; never `secrets: inherit`
+      MERGE_APP_CLIENT_ID: ${{ secrets.MERGE_APP_CLIENT_ID }}
+      MERGE_APP_PRIVATE_KEY: ${{ secrets.MERGE_APP_PRIVATE_KEY }}
+```
+
+zizmor reports `workflow_run` as `dangerous-triggers`. That trigger lives
+in the caller, never in this file. The example's existing ignore comment
+covers the `on:` key. Whether that suppression is acceptable for
+`workflow_run` is the owner's decision for each caller.
+
+Every CI run in the repository, `main` included, now starts a caller run.
+Its jobs are skipped unless the CI run's branch starts with `dependabot`.
+A skipped job takes no runner. These runs belong to the default branch's
+head commit, so skipped and cancelled gate jobs appear there.
+
+Not yet covered: a commit status that arrives after the last workflow
+(Netlify deploy previews). The `status` event can carry it. That is a
+follow-up.
+
+**Rollout.**
+
+1. Cut `dependabot-auto-merge/v3.4.0`.
+2. Grant the App Commit statuses: Read and write, accepted on both
+   organizations.
+3. Canary `nightowlstudiollc/reliquarist`, pinned to the exact tag, with
+   `mode: event` and the `NOS_RUNNER` runner.
+4. Then the self caller in this repo (`mode: event`, default runner). The
+   zizmor finding for its `workflow_run` trigger needs the owner's
+   decision first.
+5. Then `nightowlstudiollc/kebab-tax`.
+6. Move the floating `v3` only after both canaries pass. Event mode stays
+   opt in, so moving `v3` changes no poll-mode caller.
+
+**What the canary must prove live** (tests cannot):
+
+- A gate merge starts a `push` run on `main`.
+- Several CI workflows completing for one PR give one merge and no wrong
+  label.
+- A superseded head never merges: push to a Dependabot PR while its CI
+  runs.
+- The App-written status is accepted and its author matches
+  `<app-slug>[bot]`.
+- The run sees the PR's checks from a MIMOLETTE runner.
+- On a Netlify repo, a late deploy-preview status still blocks the merge
+  until it passes. Without the `status` path, such a PR may wait for the
+  next event.
+
 ### Downgrades never merge (v3.2)
 
 On 2026-11-02 Dependabot opened downgrade PRs fleet-wide. It read the
@@ -240,11 +391,11 @@ these labels.
 | --- | --- |
 | `dependabot-blocked:red-check` | A check failed on this PR and is not failing on the base branch. |
 | `dependabot-blocked:main-red` | Every failing check also fails on the base branch head. Fix `main`; the PR is probably fine. |
-| `dependabot-blocked:timeout` | Checks were still running after 55 minutes. |
+| `dependabot-blocked:timeout` | Checks were still running after 55 minutes. Poll mode only. |
 | `dependabot-blocked:no-sanity-check` | The caller names no `sanity_checks`, or a named check never ran or never passed. |
 | `dependabot-blocked:no-checks` | No other check ran, or every other check was skipped. Add a required check such as `standards-check`. |
 | `dependabot-blocked:cannot-evaluate` | Something can't be read: empty `dependency-names` or `updated-dependencies-json`, or the PR head, check list or diff. Also a first-party pin change with no clear direction, or a run that can't see its own check run. |
-| `dependabot-blocked:merge-failed` | No App token for the check reads or the merge. Or the gate passed and `gh pr merge` failed: head moved, approval missing, branch protection, or the base branch kept changing for all 3 attempts. |
+| `dependabot-blocked:merge-failed` | No App token for the check reads, the policy status (event mode) or the merge. Or the gate passed and `gh pr merge` failed: head moved, approval missing, branch protection, or the base branch kept changing for all 3 attempts. |
 | `dependabot-blocked:downgrade` | A dependency goes down, changes tag family, or has no comparable version. Or the diff moves a `smartwatermelon/github-workflows` pin down or to another tag family. Since v3.2. |
 | `dependabot-blocked:first-party-pin` | The diff moves a `smartwatermelon/github-workflows` pin up. First-party pins move by hand. Since v3.3. |
 
@@ -379,6 +530,10 @@ are still dash-form, such as `standards-check-v1`. They are current, and
 callers keep using them for now. Their sections below give the details.
 [Issue #256](https://github.com/smartwatermelon/github-workflows/issues/256)
 tracks the move to slash-form floating tags.
+
+Next release: `dependabot-auto-merge/v3.4.0` (not cut yet) adds event
+mode, opt in. See "Event mode". Callers that pass nothing new keep the
+55-minute wait.
 
 Newer releases: Tag `dependabot-auto-merge/v3.3.4` retries a merge that
 lost a base-branch race. Two Dependabot PRs can pass the gate together.

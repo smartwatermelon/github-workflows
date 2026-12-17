@@ -1163,30 +1163,34 @@ precondition. Do not set it up in a new repo.
 
 ---
 
-## New-repo bootstrap script (`smartwatermelon` only)
+## New-repo bootstrap script
 
-`new-smartwatermelon-repo.sh` is the creation-time script for a
-genuinely *new* `smartwatermelon` repo (the old fleet bulk-install script
-is retired). `smartwatermelon` being a User
-account means it can't use GitHub's org-only workflow-templates picker
-*or* Repository Rulesets to auto-attach anything on repo creation, so this
-script is the closest available approximation: one command instead of
-"create repo, then remember to install the workflows, then remember
-the one repo setting no template can seed."
+`new-repo.sh` is the creation-time script for a genuinely *new* repo.
+It works the same for `smartwatermelon` and `nightowlstudiollc`.
+One command replaces "create the repo, then remember each setting."
 
 ```bash
-./new-smartwatermelon-repo.sh <name> [--private]
+./new-repo.sh <owner>/<name> [--public|--private]
 ```
 
-This does two things:
+The owner must be `smartwatermelon` or `nightowlstudiollc`.
+Default visibility is public for `smartwatermelon` and private for `nightowlstudiollc`.
 
-1. `gh repo create <name> --template smartwatermelon/repo-template` — a
-   real [GitHub template repository](https://github.com/smartwatermelon/repo-template)
-   containing the standard caller stubs and a `.github/dependabot.yml`. Template
-   repos are a general GitHub feature, not gated to Organizations, so this
-   part genuinely works the same for a User account as it would for an Org.
-2. Sets `can_approve_pull_request_reviews: true` via the Actions API — the
-   one setting a template repo cannot seed, and the exact fix from issue
+The script does these steps and stops with the step name if one fails:
+
+1. `gh repo create <owner>/<name> --template smartwatermelon/repo-template`.
+   The [template repository](https://github.com/smartwatermelon/repo-template)
+   holds the standard caller stubs and a `.github/dependabot.yml`.
+2. Sets `can_approve_pull_request_reviews: true` through the Actions API.
+   A template cannot seed it. See issue
    [#87](https://github.com/smartwatermelon/github-workflows/issues/87).
+3. Sets `delete_branch_on_merge: true`.
+4. Turns on Dependabot alerts and Dependabot security updates.
+
+The script does not create a ruleset, because only the owner's personal account may.
+It prints three next steps for the owner.
+Apply the standard `main` ruleset.
+Add a CI workflow with a code check job.
+Add the repo to the merge-lock policy if needed.
 
 Plan: `docs/plans/2026-04-30-bulk-install-smartwatermelon-fleet.md`.

@@ -50,6 +50,8 @@ name: Dependabot Auto-Merge
 # Never `secrets: inherit` (see above).
 #
 # Event mode (v3.4, `mode: event`): no runner waits for checks. See README "Event mode".
+# Fail closed: a lost block status fails the policy job red, and evaluate refuses a head with a red
+# gate job or a dependabot-blocked label.
 #
 # Tags: dependabot-auto-merge/vX.Y.Z. Never cut the dash form; see README "Versioning".
 #
@@ -133,7 +135,7 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      recorded: ${{ steps.record.outputs.recorded }}
+      recorded: ${{ steps.clear.outputs.recorded }}
 
     steps:
       - name: Verify caller permissions
@@ -390,10 +392,14 @@ jobs:
             state=success
             desc="Passed the Dependabot gate policy"
           fi
-          # Without the status no event run can merge, so a lost pass is labeled.
+          # A lost pass is labeled. A lost block fails the job after the label step (fail closed).
           lost() {
             echo "::warning::$1 The merge App needs Commit statuses: Read and write."
-            if [ "$state" = success ]; then echo "reason=merge-failed" >> "$GITHUB_OUTPUT"; fi
+            if [ "$state" = success ]; then
+              echo "reason=merge-failed" >> "$GITHUB_OUTPUT"
+            else
+              echo "lost_block=true" >> "$GITHUB_OUTPUT"
+            fi
             exit 0
           }
           if [ -z "${GH_TOKEN:-}" ]; then
@@ -404,8 +410,25 @@ jobs:
               -f "description=${desc}" -f "target_url=${RUN_URL}"; then
             lost "Could not write the ${POLICY_CONTEXT} status on ${HEAD_SHA}."
           fi
-          if [ "$state" = success ]; then echo "recorded=true" >> "$GITHUB_OUTPUT"; fi
+          if [ "$state" = success ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; fi
           echo "::notice::Recorded ${POLICY_CONTEXT}=${state} on ${HEAD_SHA}"
+
+      # This head passed: drop blocked labels an earlier run left, because evaluate refuses a labeled PR.
+      - name: Clear blocked labels after a policy pass
+        id: clear
+        if: steps.record.outputs.passed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -uo pipefail
+          stale=$(gh pr view "$PR_URL" --json labels --jq '.labels[].name' 2>/dev/null \
+            | grep '^dependabot-blocked' | paste -sd, - || true)
+          if [ -n "$stale" ]; then
+            gh pr edit "$PR_URL" --remove-label "$stale" >/dev/null \
+              || echo "::warning::Could not remove labels: $stale; evaluate refuses this PR until they go"
+          fi
+          echo "recorded=true" >> "$GITHUB_OUTPUT"
 
       # GITHUB_TOKEN cannot read private-repo check runs. Read-only, this repo; failure: merge-failed (#87).
       - name: Mint App token for check reads
@@ -672,6 +695,13 @@ jobs:
             || echo "::warning::Could not label the PR ${want}"
           echo "::notice::Labeled ${want}"
 
+      # After the label step: a block whose status write failed leaves an older pass in place.
+      - name: Fail on a lost block status
+        if: steps.record.outputs.lost_block == 'true'
+        run: |
+          echo "::error::The policy blocked this head but could not record it; evaluate refuses the labeled PR."
+          exit 1
+
   # Event mode only (v3.4). Holds a runner for minutes, never for the whole CI run.
   evaluate:
     needs: auto-merge
@@ -756,11 +786,12 @@ jobs:
             fi
             # \u001f, not a tab: read collapses empty tab fields.
             if ! fields=$(printf '%s' "$pr" | jq -er '[.user.login, .state, .head.sha, .base.repo.full_name,
-                .html_url, .base.ref] | map(. // "" | tostring) | join("\u001f")' 2>/dev/null); then
+                .html_url, .base.ref, ([.labels[]?.name | select(startswith("dependabot-blocked"))] | join(","))]
+                | map(. // "" | tostring) | join("\u001f")' 2>/dev/null); then
               echo "::warning::PR #${n} is not readable JSON"
               continue
             fi
-            IFS=$'\037' read -r login state head base_repo url base_ref <<< "$fields"
+            IFS=$'\037' read -r login state head base_repo url base_ref blocked <<< "$fields"
             if [ "$login" != "dependabot[bot]" ]; then
               echo "::notice::PR #${n} was opened by '${login}', not dependabot[bot]"
               continue
@@ -776,6 +807,10 @@ jobs:
             if [ "$head" != "$HEAD_SHA" ]; then
               echo "::notice::PR #${n} head is now '${head}', not ${HEAD_SHA}; the event for the new head decides"
               continue
+            fi
+            # Fail closed: a blocked label stops the merge even when an older pass status survives.
+            if [ -n "$blocked" ]; then
+              skip "PR #${n} carries ${blocked}; re-run the policy run, or remove the label, to re-evaluate"
             fi
             pr_url="$url"
             break
@@ -805,7 +840,7 @@ jobs:
           echo "::notice::Evaluating ${pr_url} at ${HEAD_SHA}"
 
       # One look, never a wait: pending exits quietly and a later event decides.
-      # Every exit is gate=pass|blocked|wait|superseded, never red (#87).
+      # Every exit is gate=pass|blocked|wait|refused|superseded, never red (#87).
       - name: Evaluate checks once
         id: gate
         if: steps.find.outputs.decision == 'evaluate'
@@ -864,6 +899,7 @@ jobs:
                 | map(select((.workflow // "") != $wf) | select((.name // "") != $policy)) as $o
                 | ($o | map(select(.bucket == "fail" or .bucket == "cancel"))) as $bad
                 | [ $proof,
+                    (map(select((.workflow // "") == $wf and .bucket == "fail")) | length),
                     ($o | length),
                     ($o | map(select(.bucket as $b
                           | ["pass", "skipping", "fail", "cancel"] | index($b) | not))
@@ -879,12 +915,16 @@ jobs:
                 | @tsv'); then
               stop blocked cannot-evaluate "could not read the PR's checks: $(head -c 300 "$checks_err" | tr '\n' ' ')"
             fi
-            IFS=$'\t' read -r proof others pending bad passed sig missing bad_names <<< "$summary"
+            IFS=$'\t' read -r proof gate_red others pending bad passed sig missing bad_names <<< "$summary"
             missing="${missing#m:}"
             bad_names="${bad_names#b:}"
             if [ "$proof" -eq 0 ]; then
               # Seeing a known run proves the App token reads checks: the list is not a permission blank.
               stop blocked cannot-evaluate "the PR's checks do not show run ${PROOF_RUN_ID} (App lacks checks: read?)"
+            fi
+            # Fail closed: a red gate job on this head (a lost block status) stops the merge, label or not.
+            if [ "$gate_red" -gt 0 ]; then
+              stop refused "" "a ${SELF_WORKFLOW} job failed on $HEAD_SHA; re-run the policy run to re-evaluate"
             fi
             if [ "$bad" -gt 0 ]; then
               reason=red-check

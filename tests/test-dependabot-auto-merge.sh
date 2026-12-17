@@ -759,7 +759,7 @@ record() { # record DECISION. Env: TOKEN, STATUS_FAIL=1
   out="$(PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out" GH_TOKEN="${TOKEN-status-token}" \
     REPO=acme/site HEAD_SHA="${sha}" DECISION="$1" POLICY_CONTEXT="${ctx}" \
     RUN_URL="https://github.com/acme/site/actions/runs/${run_id}" bash -c "${record_sh}" 2>&1)" || rc=$?
-  recorded="$(_out recorded)"; reason="$(_out reason)"
+  recorded="$(_out passed)"; lost="$(_out lost_block)"; reason="$(_out reason)"
 }
 record gate
 if [[ "${rc}" -eq 0 && "${recorded}" == true && -z "${reason}" ]] \
@@ -789,12 +789,45 @@ if [[ "${rc}" -eq 0 && -z "${recorded}" && "${reason}" == merge-failed ]]; then
 else
   _bad "record refused: rc=${rc} recorded='${recorded}' reason='${reason}' out=${out}"
 fi
+STATUS_FAIL=1 record blocked
+if [[ "${rc}" -eq 0 && "${lost}" == true && -z "${reason}" ]]; then
+  _ok "block status write refused -> lost_block, so the job fails after labeling"
+else
+  _bad "lost block: rc=${rc} lost='${lost}' reason='${reason}' out=${out}"
+fi
+# Wiring: the label step still runs for that block, and the red step comes after it.
+fail_if="$(_yq "${steps_q}[] | select(.name == \"Fail on a lost block status\") | .if")"
+fail_run="$(_step 'Fail on a lost block status')"
+i_label="$(idx 'Label blocked PR')"; i_fail="$(idx 'Fail on a lost block status')"
+label_if="$(_yq "${steps_q}[] | select(.name == \"Label blocked PR\") | .if")"
+if [[ "${fail_if}" == "steps.record.outputs.lost_block == 'true'" && "${fail_run}" == *"exit 1"* \
+  && "${i_fail}" =~ ^[0-9]+$ && "${i_label}" =~ ^[0-9]+$ && i_fail -gt i_label \
+  && "${label_if}" == *"steps.policy.outputs.decision == 'blocked'"* ]]; then
+  _ok "a lost block status: labeled first, then the job fails red"
+else
+  _bad "lost-block wiring: if='${fail_if}' label=${i_label} fail=${i_fail}"
+fi
+# A pass clears blocked labels from earlier runs before evaluate looks.
+clear_sh="$(_step 'Clear blocked labels after a policy pass')"
+_fixture
+printf '%s\n' dependencies dependabot-blocked dependabot-blocked:red-check >"${STUB_DIR}/labels"
+rc=0
+out="$(PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out" GH_TOKEN=ambient \
+  PR_URL=https://github.com/acme/site/pull/7 bash -c "${clear_sh}" 2>&1)" || rc=$?
+if [[ "${rc}" -eq 0 && "$(_out recorded)" == true ]] \
+  && _called "pr edit https://github.com/acme/site/pull/7 --remove-label dependabot-blocked,dependabot-blocked:red-check [token=ambient]" \
+  && [[ "$(_yq '.jobs.auto-merge.outputs.recorded')" == "\${{ steps.clear.outputs.recorded }}" ]]; then
+  _ok "policy pass clears stale blocked labels, then hands over to evaluate"
+else
+  _bad "clear: rc=${rc} out=$(<"${STUB_DIR}/out") calls=$(<"${STUB_DIR}/calls.log")"
+fi
 
 # Event run: find the PR and its policy pass.
-_pr() { # _pr N LOGIN STATE HEAD [BASE_REPO]
-  jq -n --argjson n "$1" --arg l "$2" --arg s "$3" --arg h "$4" --arg b "${5:-acme/site}" \
+_pr() { # _pr N LOGIN STATE HEAD [BASE_REPO [LABELS]]: LABELS comma-separated
+  jq -n --argjson n "$1" --arg l "$2" --arg s "$3" --arg h "$4" --arg b "${5:-acme/site}" --arg lb "${6-}" \
     '{number: $n, user: {login: $l}, state: $s, head: {sha: $h}, base: {ref: "main", repo: {full_name: $b}},
-      html_url: "https://github.com/acme/site/pull/\($n)"}' >"${STUB_DIR}/pr.$1.json"
+      html_url: "https://github.com/acme/site/pull/\($n)",
+      labels: ($lb | split(",") | map(select(length > 0) | {name: .}))}' >"${STUB_DIR}/pr.$1.json"
 }
 _statuses() { # _statuses FILE (CONTEXT STATE LOGIN TYPE)...: a statuses list, newest first
   local f="$1" all="[]"; shift
@@ -856,6 +889,13 @@ _expect_find "a newer pass by another account cannot replace the App's block" sk
 _event_fixture; _statuses statuses.json "${ctx}" pending "${app_bot}" Bot
 find_pr
 _expect_find "App status not success -> skip" skip "(newest: pending)"
+_event_fixture; _pr 7 "dependabot[bot]" open "${sha}" acme/site "dependencies,dependabot-blocked,dependabot-blocked:downgrade"
+find_pr
+_expect_find "App-written pass plus a blocked label -> refuse (fail closed)" skip \
+  "carries dependabot-blocked,dependabot-blocked:downgrade"
+_event_fixture; _pr 7 "dependabot[bot]" open "${sha}" acme/site "dependencies"
+find_pr
+_expect_find "unrelated labels do not block" evaluate
 _event_fixture; _pr 7 "dependabot[bot]" open "${other_sha}"
 find_pr
 _expect_find "PR head moved past the event SHA -> skip, superseded never merges" skip "the event for the new head decides"
@@ -953,6 +993,15 @@ _fixture; : >"${STUB_DIR}/head"
 _checks 1 self "build|pass"
 once
 _expect_gate "event: unreadable head -> cannot-evaluate" blocked cannot-evaluate "could not read the PR head"
+# Both the block status and the label write failed: the red policy job alone stops the merge.
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 "dependabot-auto-merge / auto-merge|fail|Dependabot Auto-Merge" "build|pass"
+once
+_expect_gate "event: a red gate job on this head -> refused, no merge, no label" refused "" "re-run the policy run"
+_fixture; echo "${sha}" >"${STUB_DIR}/head"
+_checks 1 "dependabot-auto-merge / evaluate|cancel|Dependabot Auto-Merge" self "build|pass"
+once
+_expect_gate "event: a cancelled evaluate job (concurrency) does not refuse" pass ""
 
 # Two events for one PR, run in turn: the second finds the PR closed. One merge, head pinned.
 evaluate_merge_sh="$(_estep 'Approve and merge')"

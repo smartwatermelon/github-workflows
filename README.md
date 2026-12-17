@@ -217,15 +217,24 @@ Differences from the wait:
 - With no deadline, there is no `timeout` label. A PR whose last check
   never finishes stays unlabeled. The Dependabot digest still lists it.
 - `no-checks` and `no-sanity-check` are labeled as soon as every check has
-  finished and two reads agree. If a later event finds every check green,
-  it merges and removes the label.
+  finished and two reads agree.
 - With no other check at all, the run waits: it never labels `no-checks`.
 - The policy status shows in the PR's checks. The gate ignores it when it
   counts checks. A blocked policy shows it red.
-- If the status cannot be written on a blocked re-run of the same SHA, an
-  older `success` stays. The PR is labeled for the block, but an event run
-  can still merge it.
 - Poll-mode callers see one more check, a skipped `evaluate` job.
+
+**Fail closed.** An event run never merges a PR with a `dependabot-blocked`
+label, even with a `success` policy status. A policy pass removes old
+blocked labels first. To re-evaluate a blocked head, re-run the policy run.
+Removing the label also works: the next event looks again.
+
+In poll mode a removed label changes nothing. A blocked head is decided
+again only by a re-run or a new head. Re-running the gate works the same
+way in both modes.
+
+A failed status write can leave an older `success` on a blocked head.
+That policy run then labels the PR and fails red. The label alone stops
+the merge.
 
 **The trust anchor is the App-written status.** The event run trusts only
 a `success` status on the exact head SHA. Its author must be the merge App:

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Stub gh for test-new-repo.sh: records each call. Exits 1 when the call contains STUB_FAIL_ON.
+set -euo pipefail
+: "${STUB_DIR:?}"
+printf '%s\n' "$*" >>"${STUB_DIR}/calls.log"
+if [[ -n "${STUB_FAIL_ON:-}" && "$*" == *"${STUB_FAIL_ON}"* ]]; then
+  echo "stub gh: forced failure of $*" >&2
+  exit 1
+fi

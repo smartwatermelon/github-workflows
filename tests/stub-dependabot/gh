@@ -41,6 +41,23 @@ case "$1 ${2:-}" in
     cat "${f}"
     if jq -e 'any(.[]; .bucket == "pending")' "${f}" >/dev/null 2>&1; then exit 8; fi
     ;;
+  "api -X")
+    # The merge step's check runs of one name on the head: head-runs.json (default none).
+    # Any other -X call is a test error.
+    if [[ "${3:-}" != GET || "${4:-}" != */commits/*/check-runs* ]]; then
+      echo "stub gh: unhandled api -X call: $*" >&2
+      exit 98
+    fi
+    cat "${STUB_DIR}/head-runs.json" 2>/dev/null || echo '{"check_runs":[]}'
+    ;;
+  "api graphql")
+    # Unresolved review threads, already --jq-filtered (default 0).
+    cat "${STUB_DIR}/threads" 2>/dev/null || echo 0
+    ;;
+  "api "*/compare/*)
+    # behind_by, already --jq-filtered (default 0).
+    cat "${STUB_DIR}/behind" 2>/dev/null || echo 0
+    ;;
   "api "*/check-runs*)
     cat "${STUB_DIR}/main-runs" 2>/dev/null || true
     ;;

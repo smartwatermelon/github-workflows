@@ -625,8 +625,12 @@ jobs:
           set -uo pipefail
           # Approve as the App: a ruleset that requires a review rejects
           # GITHUB_TOKEN ("not permitted to approve").
-          GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr review --approve "$PR_URL" \
-            || echo "::warning::Approval failed; continuing. A required review then blocks the merge."
+          approved=0
+          if GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr review --approve "$PR_URL"; then
+            approved=1
+          else
+            echo "::warning::Approval failed; continuing. A required review then blocks the merge."
+          fi
           # Clear labels an earlier run left; this head passed.
           stale=$(gh pr view "$PR_URL" --json labels --jq '.labels[].name' 2>/dev/null \
             | grep '^dependabot-blocked' | paste -sd, - || true)
@@ -653,24 +657,66 @@ jobs:
             echo "::warning::Not merged: $1 ($state). gh: $(head -c 500 "$merge_err" | tr '\n' ' ')"
             exit 0
           }
-          # Rule types a bypass may skip: this step checks them itself, or a squash merge always meets them.
-          known_rules='["creation","deletion","non_fast_forward","pull_request","required_linear_history","required_status_checks"]'
-          # The bypass skips ruleset rules, so verify here what they would enforce: every required check passed.
-          verify_rules() { # verify_rules ADMIN: 1 also refuses a rule type this step cannot re-check
-            local rules unknown required checks ctx
+          # Verify what the bypass would skip: required checks (and their app), up to date, resolved threads.
+          verify_rules() { # verify_rules ADMIN: 1 also checks the rules a bypass would skip
+            local rules gaps required checks ctx app runs behind threads
             if ! rules=$(GH_TOKEN="$APP_TOKEN" gh api "repos/${REPO}/rules/branches/${BASE_REF}" \
                 --paginate 2>/dev/null) \
               || ! rules=$(printf '%s' "$rules" | jq -sce \
                 'if all(.[]; type == "array") then add // [] else error("not arrays") end' 2>/dev/null); then
               refuse "could not read the rules on ${BASE_REF}"
             fi
-            unknown=$(printf '%s' "$rules" | jq -r --argjson k "$known_rules" \
-              '[.[].type | select(. as $t | $k | index($t) | not)] | unique | join(", ")')
-            if [ "$1" = 1 ] && [ -n "$unknown" ]; then
-              refuse "a bypass would skip rules this gate cannot re-check on ${BASE_REF}: ${unknown}"
+            if [ "$1" = 1 ]; then
+              # Rules a bypass skips, each parameter accounted for (README "The gate"). Anything else refuses.
+              if ! gaps=$(printf '%s' "$rules" | jq -r '
+                  def extra($k): .type as $t | (((.parameters // {}) | keys) - $k) | map("\($t) parameter \(.)");
+                  [ .[] | .type as $t | (.parameters // {}) as $p
+                    | if $t == "pull_request" then
+                        extra(["required_approving_review_count", "dismiss_stale_reviews_on_push",
+                          "require_code_owner_review", "require_last_push_approval",
+                          "required_review_thread_resolution", "allowed_merge_methods", "required_reviewers",
+                          "dismissal_restriction", "require_extra_approval_for_unattributed_changes"])
+                        + (if ($p.required_approving_review_count // 0) > 1
+                           then ["required_approving_review_count=\($p.required_approving_review_count)"] else [] end)
+                        + (if $p.allowed_merge_methods != null and ($p.allowed_merge_methods | index("squash") | not)
+                           then ["allowed_merge_methods without squash"] else [] end)
+                        + (if ($p.required_reviewers // []) | length > 0 then ["required_reviewers"] else [] end)
+                      elif $t == "required_status_checks" then
+                        extra(["required_status_checks", "strict_required_status_checks_policy",
+                          "do_not_enforce_on_create"])
+                        + ([$p.required_status_checks[]? | keys[] | select(. != "context" and . != "integration_id")]
+                           | map("required_status_checks entry key \(.)"))
+                      elif ["creation", "deletion", "non_fast_forward", "required_linear_history"] | index($t) then
+                        extra([])
+                      else ["rule \($t)"] end ] | add // [] | unique | join("; ")' 2>/dev/null); then
+                refuse "could not judge the rules on ${BASE_REF}"
+              fi
+              if [ -n "$gaps" ]; then
+                refuse "a bypass would skip rules this gate cannot re-check on ${BASE_REF}: ${gaps}"
+              fi
+              if printf '%s' "$rules" | jq -e 'any(.[]; .parameters.strict_required_status_checks_policy == true)' \
+                  >/dev/null; then
+                behind=$(GH_TOKEN="$APP_TOKEN" gh api "repos/${REPO}/compare/${BASE_REF}...${HEAD_SHA}" \
+                  --jq .behind_by 2>/dev/null || true)
+                [ "$behind" = 0 ] || refuse "the branch must be up to date and is behind ${BASE_REF} by '${behind}'"
+              fi
+              if printf '%s' "$rules" | jq -e 'any(.[]; .parameters.required_review_thread_resolution == true)' \
+                  >/dev/null; then
+                if [ -z "${READ_TOKEN:-}" ]; then refuse "no App token to read the review threads"; fi
+                threads=$(GH_TOKEN="$READ_TOKEN" gh api graphql -F owner="${REPO%%/*}" -F name="${REPO#*/}" \
+                  -F number="${PR_URL##*/}" -f query="query(\$owner: String!, \$name: String!, \$number: Int!) {
+                    repository(owner: \$owner, name: \$name) { pullRequest(number: \$number) {
+                      reviewThreads(first: 100) { totalCount nodes { isResolved } } } } }" \
+                  --jq '.data.repository.pullRequest.reviewThreads
+                    | if .totalCount > 100 then -1 else [.nodes[] | select(.isResolved | not)] | length end' \
+                  2>/dev/null || true)
+                [ "$threads" = 0 ] || refuse "review threads must be resolved; unresolved: '${threads}'"
+              fi
             fi
+            # One line per required check: context, then integration_id (empty: any source).
             required=$(printf '%s' "$rules" | jq -r '[.[] | select(.type == "required_status_checks")
-              | .parameters.required_status_checks[]?.context] | unique | .[]')
+              | .parameters.required_status_checks[]? | [.context, (.integration_id // "" | tostring)]]
+              | unique | .[] | join("\u001f")')
             [ -n "$required" ] || return 0
             if [ -z "${READ_TOKEN:-}" ]; then refuse "no App token to re-read the required checks"; fi
             # Exits nonzero while a check is pending; judge the JSON.
@@ -678,11 +724,20 @@ jobs:
             if ! printf '%s' "$checks" | jq -e 'type == "array"' >/dev/null 2>&1; then
               refuse "could not re-read the PR's checks"
             fi
-            while IFS= read -r ctx; do
+            while IFS=$'\037' read -r ctx app; do
               # pass or skipping: what GitHub itself accepts for a required check.
               if ! printf '%s' "$checks" | jq -e --arg c "$ctx" \
                   'any(.[]; .name == $c and (.bucket == "pass" or .bucket == "skipping"))' >/dev/null; then
                 refuse "required check '${ctx}' has not passed on ${HEAD_SHA}"
+              fi
+              [ -n "$app" ] || continue
+              # A pinned source: a check run of that name from that app must have passed.
+              runs=$(GH_TOKEN="$READ_TOKEN" gh api -X GET "repos/${REPO}/commits/${HEAD_SHA}/check-runs" \
+                -f check_name="$ctx" -f per_page=100 2>/dev/null || true)
+              if ! printf '%s' "$runs" | jq -e --argjson a "$app" 'any(.check_runs[]?; .app.id == $a
+                  and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
+                  >/dev/null 2>&1; then
+                refuse "required check '${ctx}' has not passed from app ${app} on ${HEAD_SHA}"
               fi
             done <<< "$required"
           }
@@ -710,13 +765,17 @@ jobs:
             case "$status" in
               # BLOCKED: gh refuses unless --admin; GitHub then merges only if the App may bypass.
               BLOCKED)
+                # The App's approval of this re-checked head stands in for the review the bypass skips.
+                [ "$approved" = 1 ] || refuse "the App's approval failed, so a bypass would merge an unapproved head"
                 verify_rules 1
                 admin=(--admin)
                 echo "::notice::mergeStateStatus=BLOCKED; merging with --admin" \
                   "(through the App's ruleset bypass, if it has one)" ;;
               # gh sends the merge without asking, and GitHub may apply a bypass (cli/cli#14930).
               CLEAN|HAS_HOOKS|UNSTABLE|BEHIND|DIRTY) verify_rules 0 ;;
-              *) verify_rules 1 ;;
+              *)
+                [ "$approved" = 1 ] || refuse "the App's approval failed, and an unknown state may bypass"
+                verify_rules 1 ;;
             esac
           }
           # Not --auto: it survives a rebase and then waits on required checks only.
@@ -1080,8 +1139,12 @@ jobs:
           set -uo pipefail
           # Approve as the App: a ruleset that requires a review rejects
           # GITHUB_TOKEN ("not permitted to approve").
-          GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr review --approve "$PR_URL" \
-            || echo "::warning::Approval failed; continuing. A required review then blocks the merge."
+          approved=0
+          if GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr review --approve "$PR_URL"; then
+            approved=1
+          else
+            echo "::warning::Approval failed; continuing. A required review then blocks the merge."
+          fi
           # Clear labels an earlier run left; this head passed.
           stale=$(gh pr view "$PR_URL" --json labels --jq '.labels[].name' 2>/dev/null \
             | grep '^dependabot-blocked' | paste -sd, - || true)
@@ -1108,24 +1171,66 @@ jobs:
             echo "::warning::Not merged: $1 ($state). gh: $(head -c 500 "$merge_err" | tr '\n' ' ')"
             exit 0
           }
-          # Rule types a bypass may skip: this step checks them itself, or a squash merge always meets them.
-          known_rules='["creation","deletion","non_fast_forward","pull_request","required_linear_history","required_status_checks"]'
-          # The bypass skips ruleset rules, so verify here what they would enforce: every required check passed.
-          verify_rules() { # verify_rules ADMIN: 1 also refuses a rule type this step cannot re-check
-            local rules unknown required checks ctx
+          # Verify what the bypass would skip: required checks (and their app), up to date, resolved threads.
+          verify_rules() { # verify_rules ADMIN: 1 also checks the rules a bypass would skip
+            local rules gaps required checks ctx app runs behind threads
             if ! rules=$(GH_TOKEN="$APP_TOKEN" gh api "repos/${REPO}/rules/branches/${BASE_REF}" \
                 --paginate 2>/dev/null) \
               || ! rules=$(printf '%s' "$rules" | jq -sce \
                 'if all(.[]; type == "array") then add // [] else error("not arrays") end' 2>/dev/null); then
               refuse "could not read the rules on ${BASE_REF}"
             fi
-            unknown=$(printf '%s' "$rules" | jq -r --argjson k "$known_rules" \
-              '[.[].type | select(. as $t | $k | index($t) | not)] | unique | join(", ")')
-            if [ "$1" = 1 ] && [ -n "$unknown" ]; then
-              refuse "a bypass would skip rules this gate cannot re-check on ${BASE_REF}: ${unknown}"
+            if [ "$1" = 1 ]; then
+              # Rules a bypass skips, each parameter accounted for (README "The gate"). Anything else refuses.
+              if ! gaps=$(printf '%s' "$rules" | jq -r '
+                  def extra($k): .type as $t | (((.parameters // {}) | keys) - $k) | map("\($t) parameter \(.)");
+                  [ .[] | .type as $t | (.parameters // {}) as $p
+                    | if $t == "pull_request" then
+                        extra(["required_approving_review_count", "dismiss_stale_reviews_on_push",
+                          "require_code_owner_review", "require_last_push_approval",
+                          "required_review_thread_resolution", "allowed_merge_methods", "required_reviewers",
+                          "dismissal_restriction", "require_extra_approval_for_unattributed_changes"])
+                        + (if ($p.required_approving_review_count // 0) > 1
+                           then ["required_approving_review_count=\($p.required_approving_review_count)"] else [] end)
+                        + (if $p.allowed_merge_methods != null and ($p.allowed_merge_methods | index("squash") | not)
+                           then ["allowed_merge_methods without squash"] else [] end)
+                        + (if ($p.required_reviewers // []) | length > 0 then ["required_reviewers"] else [] end)
+                      elif $t == "required_status_checks" then
+                        extra(["required_status_checks", "strict_required_status_checks_policy",
+                          "do_not_enforce_on_create"])
+                        + ([$p.required_status_checks[]? | keys[] | select(. != "context" and . != "integration_id")]
+                           | map("required_status_checks entry key \(.)"))
+                      elif ["creation", "deletion", "non_fast_forward", "required_linear_history"] | index($t) then
+                        extra([])
+                      else ["rule \($t)"] end ] | add // [] | unique | join("; ")' 2>/dev/null); then
+                refuse "could not judge the rules on ${BASE_REF}"
+              fi
+              if [ -n "$gaps" ]; then
+                refuse "a bypass would skip rules this gate cannot re-check on ${BASE_REF}: ${gaps}"
+              fi
+              if printf '%s' "$rules" | jq -e 'any(.[]; .parameters.strict_required_status_checks_policy == true)' \
+                  >/dev/null; then
+                behind=$(GH_TOKEN="$APP_TOKEN" gh api "repos/${REPO}/compare/${BASE_REF}...${HEAD_SHA}" \
+                  --jq .behind_by 2>/dev/null || true)
+                [ "$behind" = 0 ] || refuse "the branch must be up to date and is behind ${BASE_REF} by '${behind}'"
+              fi
+              if printf '%s' "$rules" | jq -e 'any(.[]; .parameters.required_review_thread_resolution == true)' \
+                  >/dev/null; then
+                if [ -z "${READ_TOKEN:-}" ]; then refuse "no App token to read the review threads"; fi
+                threads=$(GH_TOKEN="$READ_TOKEN" gh api graphql -F owner="${REPO%%/*}" -F name="${REPO#*/}" \
+                  -F number="${PR_URL##*/}" -f query="query(\$owner: String!, \$name: String!, \$number: Int!) {
+                    repository(owner: \$owner, name: \$name) { pullRequest(number: \$number) {
+                      reviewThreads(first: 100) { totalCount nodes { isResolved } } } } }" \
+                  --jq '.data.repository.pullRequest.reviewThreads
+                    | if .totalCount > 100 then -1 else [.nodes[] | select(.isResolved | not)] | length end' \
+                  2>/dev/null || true)
+                [ "$threads" = 0 ] || refuse "review threads must be resolved; unresolved: '${threads}'"
+              fi
             fi
+            # One line per required check: context, then integration_id (empty: any source).
             required=$(printf '%s' "$rules" | jq -r '[.[] | select(.type == "required_status_checks")
-              | .parameters.required_status_checks[]?.context] | unique | .[]')
+              | .parameters.required_status_checks[]? | [.context, (.integration_id // "" | tostring)]]
+              | unique | .[] | join("\u001f")')
             [ -n "$required" ] || return 0
             if [ -z "${READ_TOKEN:-}" ]; then refuse "no App token to re-read the required checks"; fi
             # Exits nonzero while a check is pending; judge the JSON.
@@ -1133,11 +1238,20 @@ jobs:
             if ! printf '%s' "$checks" | jq -e 'type == "array"' >/dev/null 2>&1; then
               refuse "could not re-read the PR's checks"
             fi
-            while IFS= read -r ctx; do
+            while IFS=$'\037' read -r ctx app; do
               # pass or skipping: what GitHub itself accepts for a required check.
               if ! printf '%s' "$checks" | jq -e --arg c "$ctx" \
                   'any(.[]; .name == $c and (.bucket == "pass" or .bucket == "skipping"))' >/dev/null; then
                 refuse "required check '${ctx}' has not passed on ${HEAD_SHA}"
+              fi
+              [ -n "$app" ] || continue
+              # A pinned source: a check run of that name from that app must have passed.
+              runs=$(GH_TOKEN="$READ_TOKEN" gh api -X GET "repos/${REPO}/commits/${HEAD_SHA}/check-runs" \
+                -f check_name="$ctx" -f per_page=100 2>/dev/null || true)
+              if ! printf '%s' "$runs" | jq -e --argjson a "$app" 'any(.check_runs[]?; .app.id == $a
+                  and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))' \
+                  >/dev/null 2>&1; then
+                refuse "required check '${ctx}' has not passed from app ${app} on ${HEAD_SHA}"
               fi
             done <<< "$required"
           }
@@ -1165,13 +1279,17 @@ jobs:
             case "$status" in
               # BLOCKED: gh refuses unless --admin; GitHub then merges only if the App may bypass.
               BLOCKED)
+                # The App's approval of this re-checked head stands in for the review the bypass skips.
+                [ "$approved" = 1 ] || refuse "the App's approval failed, so a bypass would merge an unapproved head"
                 verify_rules 1
                 admin=(--admin)
                 echo "::notice::mergeStateStatus=BLOCKED; merging with --admin" \
                   "(through the App's ruleset bypass, if it has one)" ;;
               # gh sends the merge without asking, and GitHub may apply a bypass (cli/cli#14930).
               CLEAN|HAS_HOOKS|UNSTABLE|BEHIND|DIRTY) verify_rules 0 ;;
-              *) verify_rules 1 ;;
+              *)
+                [ "$approved" = 1 ] || refuse "the App's approval failed, and an unknown state may bypass"
+                verify_rules 1 ;;
             esac
           }
           # Not --auto: it survives a rebase and then waits on required checks only.

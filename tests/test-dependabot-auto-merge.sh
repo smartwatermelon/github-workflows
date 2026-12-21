@@ -666,7 +666,7 @@ fi
 _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; _rules
 jq '. + [{type: "required_deployments"}]' "${STUB_DIR}/rules.json" >"${STUB_DIR}/r" && mv "${STUB_DIR}/r" "${STUB_DIR}/rules.json"
 merge
-if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "cannot re-check on main: required_deployments" <<<"${out}"; then
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "cannot re-check on main: rule required_deployments" <<<"${out}"; then
   _ok "BLOCKED + a rule type the gate cannot re-check -> merge-failed, no --admin"
 else
   _bad "unknown rule: reason='${reason}' merges=${merges} out=${out}"
@@ -679,6 +679,106 @@ if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]]; then
 else
   _bad "unknown state: reason='${reason}' merges=${merges}"
 fi
+# Rule parameters a bypass would skip: each accepted shape merges with --admin, each gap refuses.
+live_pr='{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":false,"required_reviewers":[],
+  "require_code_owner_review":true,"dismissal_restriction":{"enabled":false,"allowed_actors":[]},
+  "require_last_push_approval":true,"required_review_thread_resolution":false,
+  "require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["merge","squash","rebase"]}'
+bypass() { # bypass LABEL WANT(merge|refuse) PR_PARAMS_EDIT [RSC_RULE_JSON] [NOTICE]
+  _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"
+  jq -n --argjson p "${live_pr}" --argjson r "${4:-null}" \
+    '[{type: "deletion"}, {type: "non_fast_forward"}, {type: "pull_request", parameters: ($p | '"$3"')}]
+     + (if $r == null then [] else [$r] end)' >"${STUB_DIR}/rules.json"
+  printf '%s\n' '[{"name":"ci","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+  merge
+  if [[ "$2" == merge && "${rc}" -eq 0 && -z "${reason}" && "${merges}" -eq 1 && "${admins}" -eq 1 ]] \
+    || [[ "$2" == refuse && "${rc}" -eq 0 && "${reason}" == merge-failed && "${merges}" -eq 0 \
+      && "${out}" == *"${5:-Not merged}"* ]]; then
+    _ok "bypass: $1"
+  else
+    _bad "bypass: $1: rc=${rc} reason='${reason}' merges=${merges} admins=${admins} out=${out}"
+  fi
+}
+bypass "the live ruleset's parameters -> --admin merge" merge '.'
+bypass "squash-only merge methods -> --admin merge" merge '.allowed_merge_methods = ["squash"]'
+bypass "two approvals required -> refused" refuse '.required_approving_review_count = 2' \
+  "" "required_approving_review_count=2"
+bypass "merge methods without squash -> refused" refuse '.allowed_merge_methods = ["merge"]' \
+  "" "allowed_merge_methods without squash"
+bypass "required reviewer teams -> refused" refuse '.required_reviewers = [{"reviewer":{"id":1}}]' \
+  "" "required_reviewers"
+bypass "an unknown pull_request parameter -> refused" refuse '.new_knob = true' \
+  "" "pull_request parameter new_knob"
+bypass "an unknown required_status_checks parameter -> refused" refuse '.' \
+  '{"type":"required_status_checks","parameters":{"required_status_checks":[],"new_knob":1}}' \
+  "required_status_checks parameter new_knob"
+bypass "thread resolution, none open -> --admin merge" merge '.required_review_thread_resolution = true'
+_threads_case() { # _threads_case COUNT
+  _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; echo "$1" >"${STUB_DIR}/threads"
+  jq -n --argjson p "${live_pr}" '[{type: "pull_request", parameters: ($p | .required_review_thread_resolution = true)}]' \
+    >"${STUB_DIR}/rules.json"
+  merge
+}
+for n in 2 -1; do
+  _threads_case "${n}"
+  if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "unresolved: '${n}'" <<<"${out}" \
+    && _called "api graphql"; then
+    _ok "bypass: thread resolution required, threads=${n} -> refused"
+  else
+    _bad "threads ${n}: reason='${reason}' merges=${merges} out=${out}"
+  fi
+done
+strict='{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,
+  "required_status_checks":[{"context":"ci"}]}}'
+bypass "up to date required, not behind -> --admin merge" merge '.' "${strict}"
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; echo 3 >"${STUB_DIR}/behind"
+jq -n --argjson r "${strict}" '[$r]' >"${STUB_DIR}/rules.json"
+printf '%s\n' '[{"name":"ci","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "behind main by '3'" <<<"${out}"; then
+  _ok "bypass: up to date required, behind by 3 -> refused, never --admin past it"
+else
+  _bad "strict behind: reason='${reason}' merges=${merges} out=${out}"
+fi
+_fixture; echo BEHIND >"${STUB_DIR}/merge-state"
+printf '%s\n' "X Pull request acme/site#7 is not mergeable: the head branch is not up to date with the base branch." \
+  >"${STUB_DIR}/merge.seq"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 1 && "${admins}" -eq 0 ]]; then
+  _ok "BEHIND -> gh's normal path without --admin, so gh refuses and the PR is labeled"
+else
+  _bad "behind state: reason='${reason}' merges=${merges} admins=${admins}"
+fi
+pinned_ci='{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"ci","integration_id":15368}]}}'
+_app_case() { # _app_case APP_ID CONCLUSION
+  _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"
+  jq -n --argjson r "${pinned_ci}" '[$r]' >"${STUB_DIR}/rules.json"
+  printf '%s\n' '[{"name":"ci","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+  jq -n --argjson a "$1" --arg c "$2" '{check_runs: [{name: "ci", app: {id: $a}, conclusion: $c}]}' \
+    >"${STUB_DIR}/head-runs.json"
+  merge
+}
+_app_case 15368 success
+if [[ -z "${reason}" && "${merges}" -eq 1 && "${admins}" -eq 1 ]] \
+  && _called "api -X GET repos/acme/site/commits/${sha}/check-runs -f check_name=ci -f per_page=100 [token=read-token]"; then
+  _ok "bypass: required check pinned to an app, passed from that app -> --admin merge"
+else
+  _bad "pinned app ok: reason='${reason}' merges=${merges} out=${out} calls=$(<"${STUB_DIR}/calls.log")"
+fi
+_app_case 999 success
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "from app 15368" <<<"${out}"; then
+  _ok "bypass: required check pinned to an app, passed from another app -> refused"
+else
+  _bad "pinned app other: reason='${reason}' merges=${merges} out=${out}"
+fi
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; : >"${STUB_DIR}/fail.pr-review"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "approval failed, so a bypass" <<<"${out}"; then
+  _ok "bypass: the App's approval failed -> refused, no --admin"
+else
+  _bad "approval failed: reason='${reason}' merges=${merges} out=${out}"
+fi
+
 _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; : >"${STUB_DIR}/fail.rules"
 merge
 if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "could not read the rules on main" <<<"${out}"; then

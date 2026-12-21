@@ -169,6 +169,27 @@ gate covers the other risk, a bump that breaks the build.
   the bypass is for. A squash merge always meets the other four rules.
   Any other rule labels the PR `merge-failed` instead. Examples are a
   merge queue, required deployments, or code scanning.
+- The step also checks each parameter of those rules. A parameter it
+  does not know labels the PR `merge-failed`. The known parameters are
+  handled as follows:
+  - Code-owner review, last-push approval and stale-review dismissal:
+    the App approved this head, and the step checks the head again. If
+    the approval failed, there is no bypass merge.
+  - Required approvals: one is accepted. More than one refuses.
+  - Allowed merge methods: the list must include squash.
+  - Required reviewer teams: any team refuses.
+  - Resolved review threads: the step counts open threads. Any open
+    thread refuses.
+  - Dismissal restriction: it controls who can dismiss reviews, so it
+    has no effect on the merge.
+  - Extra approval for unattributed changes: it applies only to Copilot
+    pull requests, so it has no effect on Dependabot.
+  - A required check pinned to an app: a check run of that name from
+    that app must have passed on the head.
+  - Branch must be up to date: the head must not be behind the base.
+    A PR that GitHub marks behind gets no admin flag. Then `gh`
+    refuses it.
+  - Skip on branch creation: it has no effect on a merge.
 - The same rule check runs when GitHub has not computed the merge state
   yet. In that case `gh` sends the merge without asking. GitHub can then
   apply a bypass, as cli/cli#14930 reports.

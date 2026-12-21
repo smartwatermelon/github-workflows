@@ -710,7 +710,8 @@ jobs:
                   --jq '.data.repository.pullRequest.reviewThreads
                     | if .totalCount > 100 then -1 else [.nodes[] | select(.isResolved | not)] | length end' \
                   2>/dev/null || true)
-                [ "$threads" = 0 ] || refuse "review threads must be resolved; unresolved: '${threads}'"
+                tmsg="${threads/#-1/over 100, not counted}"
+                [ "$threads" = 0 ] || refuse "review threads must be resolved; unresolved: '${tmsg}'"
               fi
             fi
             # One line per required check: context, then integration_id (empty: any source).
@@ -1224,7 +1225,8 @@ jobs:
                   --jq '.data.repository.pullRequest.reviewThreads
                     | if .totalCount > 100 then -1 else [.nodes[] | select(.isResolved | not)] | length end' \
                   2>/dev/null || true)
-                [ "$threads" = 0 ] || refuse "review threads must be resolved; unresolved: '${threads}'"
+                tmsg="${threads/#-1/over 100, not counted}"
+                [ "$threads" = 0 ] || refuse "review threads must be resolved; unresolved: '${tmsg}'"
               fi
             fi
             # One line per required check: context, then integration_id (empty: any source).

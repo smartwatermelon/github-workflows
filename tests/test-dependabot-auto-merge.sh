@@ -721,7 +721,8 @@ _threads_case() { # _threads_case COUNT
 }
 for n in 2 -1; do
   _threads_case "${n}"
-  if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "unresolved: '${n}'" <<<"${out}" \
+  want="${n/#-1/over 100, not counted}"
+  if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "unresolved: '${want}'" <<<"${out}" \
     && _called "api graphql"; then
     _ok "bypass: thread resolution required, threads=${n} -> refused"
   else

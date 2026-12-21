@@ -19,6 +19,15 @@ case "$1 ${2:-}" in
   "pr view")
     if [[ "$*" == *labels* ]]; then
       cat "${STUB_DIR}/labels" 2>/dev/null || true
+    elif [[ "$*" == *mergeStateStatus* ]]; then
+      # merge-state (default CLEAN) and review-decision; fail.merge-state makes the read fail.
+      if [[ -f "${STUB_DIR}/fail.merge-state" ]]; then echo "stub gh: merge state refused" >&2; exit 1; fi
+      st="$(cat "${STUB_DIR}/merge-state" 2>/dev/null || echo CLEAN)"
+      if [[ "$*" == *reviewDecision* ]]; then
+        printf 'mergeStateStatus=%s reviewDecision=%s\n' "${st}" "$(cat "${STUB_DIR}/review-decision" 2>/dev/null || echo APPROVED)"
+      else
+        printf '%s\n' "${st}"
+      fi
     else
       cat "${STUB_DIR}/head"
     fi
@@ -31,6 +40,23 @@ case "$1 ${2:-}" in
     [[ -f "${f}" ]] || { echo "stub gh: no fixture ${f}" >&2; exit 98; }
     cat "${f}"
     if jq -e 'any(.[]; .bucket == "pending")' "${f}" >/dev/null 2>&1; then exit 8; fi
+    ;;
+  "api -X")
+    # The merge step's check runs of one name on the head: head-runs.json (default none).
+    # Any other -X call is a test error.
+    if [[ "${3:-}" != GET || "${4:-}" != */commits/*/check-runs* ]]; then
+      echo "stub gh: unhandled api -X call: $*" >&2
+      exit 98
+    fi
+    cat "${STUB_DIR}/head-runs.json" 2>/dev/null || echo '{"check_runs":[]}'
+    ;;
+  "api graphql")
+    # Unresolved review threads, already --jq-filtered (default 0).
+    cat "${STUB_DIR}/threads" 2>/dev/null || echo 0
+    ;;
+  "api "*/compare/*)
+    # behind_by, already --jq-filtered (default 0).
+    cat "${STUB_DIR}/behind" 2>/dev/null || echo 0
     ;;
   "api "*/check-runs*)
     cat "${STUB_DIR}/main-runs" 2>/dev/null || true
@@ -46,6 +72,11 @@ case "$1 ${2:-}" in
     # statuses.<sha>.json when present, so a test can put a status on another commit.
     s="${2%/statuses*}"; s="${s##*/}"
     if [[ -f "${STUB_DIR}/statuses.${s}.json" ]]; then cat "${STUB_DIR}/statuses.${s}.json"; else cat "${STUB_DIR}/statuses.json"; fi
+    ;;
+  "api "*/rules/branches/*)
+    # rules.json: the branch rules (default none); fail.rules makes the read fail.
+    if [[ -f "${STUB_DIR}/fail.rules" ]]; then echo "stub gh: rules refused" >&2; exit 1; fi
+    cat "${STUB_DIR}/rules.json" 2>/dev/null || echo '[]'
     ;;
   "api "*/commits/*/pulls)
     cat "${STUB_DIR}/commit-pulls.json" 2>/dev/null || echo '[]'

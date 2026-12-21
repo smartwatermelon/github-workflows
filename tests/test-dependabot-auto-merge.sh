@@ -505,15 +505,29 @@ SANITY=$'build\ntests\n' gate
 _expect_gate "multi-line sanity_checks -> pass" pass "" "All 2 other checks"
 
 # --- merge step --------------------------------------------------------
-merge() {
+_mpr() { # _mpr [JQ_EDIT]: pr.7.json for the merge step, an open Dependabot PR at ${sha} on main
+  jq -n --arg h "${sha}" '{number: 7, user: {login: "dependabot[bot]"}, state: "open", merged: false,
+    draft: false, head: {sha: $h}, base: {ref: "main"}} | '"${1:-.}" >"${STUB_DIR}/pr.7.json"
+}
+merge() { # Env: APP, READ, MPR (a _mpr edit)
+  _mpr "${MPR:-.}"
   rc=0
   out="$(PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out" \
-    PR_URL=https://github.com/acme/site/pull/7 HEAD_SHA="${sha}" \
-    GH_TOKEN=ambient APP_TOKEN="${APP-app-token}" MERGE_ATTEMPTS=3 MERGE_PAUSE_SECONDS=0 \
+    PR_URL=https://github.com/acme/site/pull/7 HEAD_SHA="${sha}" REPO=acme/site BASE_REF=main \
+    GH_TOKEN=ambient APP_TOKEN="${APP-app-token}" READ_TOKEN="${READ-read-token}" \
+    MERGE_ATTEMPTS=3 MERGE_PAUSE_SECONDS=0 \
     bash -c "${merge_sh}" 2>&1)" || rc=$?
   reason="$(_out reason)"
   merges="$(grep -c '^pr merge ' "${STUB_DIR}/calls.log" || true)"
   pinned="$(grep -c "^pr merge --squash --delete-branch --match-head-commit ${sha} " "${STUB_DIR}/calls.log" || true)"
+  admins="$(grep -c "^pr merge .*--admin" "${STUB_DIR}/calls.log" || true)"
+}
+_rules() { # _rules CONTEXT...: rules.json with the ruleset rules on main and these required checks
+  jq -n '$ARGS.positional as $c | [{type: "deletion"}, {type: "non_fast_forward"},
+    {type: "pull_request", parameters: {require_code_owner_review: true}}]
+    + (if ($c | length) > 0 then [{type: "required_status_checks",
+        parameters: {required_status_checks: ($c | map({context: .}))}}] else [] end)' \
+    --args "$@" >"${STUB_DIR}/rules.json"
 }
 base_err="GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)"
 # Unverified wording: GitHub's error when --match-head-commit no longer matches the head.
@@ -609,6 +623,219 @@ if [[ "${rc}" -eq 0 && "${reason}" == "merge-failed" && "${merges}" -eq 2 ]]; th
   _ok "base race, then another error -> merge-failed, no further retry"
 else
   _bad "race then other error: rc=${rc} reason='${reason}' merges=${merges}"
+fi
+
+# --- merge through the App's ruleset bypass (code-owner review the App cannot give) ---
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; _rules "standards-check / run-standards-check"
+printf '%s\n' '[{"name":"standards-check / run-standards-check","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+merge
+if [[ "${rc}" -eq 0 && -z "${reason}" && "${merges}" -eq 1 && "${admins}" -eq 1 && "${pinned}" -eq 1 ]] \
+  && _called "--match-head-commit ${sha} --admin https://github.com/acme/site/pull/7 [token=app-token]" \
+  && _called "pr checks https://github.com/acme/site/pull/7 --json name,bucket [token=read-token]"; then
+  _ok "BLOCKED + required check passed -> one --admin merge, head pinned, checks re-read with the read token"
+else
+  _bad "bypass merge: rc=${rc} reason='${reason}' merges=${merges} admins=${admins} calls=$(<"${STUB_DIR}/calls.log")"
+fi
+_fixture; _rules "standards-check / run-standards-check"
+printf '%s\n' '[{"name":"standards-check / run-standards-check","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+merge
+if [[ "${rc}" -eq 0 && -z "${reason}" && "${merges}" -eq 1 && "${admins}" -eq 0 ]]; then
+  _ok "CLEAN -> plain merge, never --admin"
+else
+  _bad "clean merge: rc=${rc} reason='${reason}' merges=${merges} admins=${admins}"
+fi
+for bucket in pending fail; do
+  _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; _rules "tests"
+  printf '[{"name":"tests","bucket":"%s"}]\n' "${bucket}" >"${STUB_DIR}/checks.1.json"
+  merge
+  if [[ "${rc}" -eq 0 && "${reason}" == merge-failed && "${merges}" -eq 0 ]] \
+    && grep -qF "required check 'tests' has not passed" <<<"${out}"; then
+    _ok "BLOCKED + required check ${bucket} -> merge-failed, no merge"
+  else
+    _bad "required ${bucket}: rc=${rc} reason='${reason}' merges=${merges} out=${out}"
+  fi
+done
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; _rules "tests"
+printf '%s\n' '[{"name":"lint","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]]; then
+  _ok "BLOCKED + required check never reported -> merge-failed, no merge"
+else
+  _bad "required missing: reason='${reason}' merges=${merges}"
+fi
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; _rules
+jq '. + [{type: "required_deployments"}]' "${STUB_DIR}/rules.json" >"${STUB_DIR}/r" && mv "${STUB_DIR}/r" "${STUB_DIR}/rules.json"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "cannot re-check on main: rule required_deployments" <<<"${out}"; then
+  _ok "BLOCKED + a rule type the gate cannot re-check -> merge-failed, no --admin"
+else
+  _bad "unknown rule: reason='${reason}' merges=${merges} out=${out}"
+fi
+_fixture; echo UNKNOWN >"${STUB_DIR}/merge-state"; _rules
+jq '. + [{type: "merge_queue"}]' "${STUB_DIR}/rules.json" >"${STUB_DIR}/r" && mv "${STUB_DIR}/r" "${STUB_DIR}/rules.json"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]]; then
+  _ok "UNKNOWN (gh merges without asking) is held to the BLOCKED rule check"
+else
+  _bad "unknown state: reason='${reason}' merges=${merges}"
+fi
+# Rule parameters a bypass would skip: each accepted shape merges with --admin, each gap refuses.
+live_pr='{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":false,"required_reviewers":[],
+  "require_code_owner_review":true,"dismissal_restriction":{"enabled":false,"allowed_actors":[]},
+  "require_last_push_approval":true,"required_review_thread_resolution":false,
+  "require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["merge","squash","rebase"]}'
+bypass() { # bypass LABEL WANT(merge|refuse) PR_PARAMS_EDIT [RSC_RULE_JSON] [NOTICE]
+  _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"
+  jq -n --argjson p "${live_pr}" --argjson r "${4:-null}" \
+    '[{type: "deletion"}, {type: "non_fast_forward"}, {type: "pull_request", parameters: ($p | '"$3"')}]
+     + (if $r == null then [] else [$r] end)' >"${STUB_DIR}/rules.json"
+  printf '%s\n' '[{"name":"ci","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+  merge
+  if [[ "$2" == merge && "${rc}" -eq 0 && -z "${reason}" && "${merges}" -eq 1 && "${admins}" -eq 1 ]] \
+    || [[ "$2" == refuse && "${rc}" -eq 0 && "${reason}" == merge-failed && "${merges}" -eq 0 \
+      && "${out}" == *"${5:-Not merged}"* ]]; then
+    _ok "bypass: $1"
+  else
+    _bad "bypass: $1: rc=${rc} reason='${reason}' merges=${merges} admins=${admins} out=${out}"
+  fi
+}
+bypass "the live ruleset's parameters -> --admin merge" merge '.'
+bypass "squash-only merge methods -> --admin merge" merge '.allowed_merge_methods = ["squash"]'
+bypass "two approvals required -> refused" refuse '.required_approving_review_count = 2' \
+  "" "required_approving_review_count=2"
+bypass "merge methods without squash -> refused" refuse '.allowed_merge_methods = ["merge"]' \
+  "" "allowed_merge_methods without squash"
+bypass "required reviewer teams -> refused" refuse '.required_reviewers = [{"reviewer":{"id":1}}]' \
+  "" "required_reviewers"
+bypass "an unknown pull_request parameter -> refused" refuse '.new_knob = true' \
+  "" "pull_request parameter new_knob"
+bypass "an unknown required_status_checks parameter -> refused" refuse '.' \
+  '{"type":"required_status_checks","parameters":{"required_status_checks":[],"new_knob":1}}' \
+  "required_status_checks parameter new_knob"
+bypass "thread resolution, none open -> --admin merge" merge '.required_review_thread_resolution = true'
+_threads_case() { # _threads_case COUNT
+  _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; echo "$1" >"${STUB_DIR}/threads"
+  jq -n --argjson p "${live_pr}" '[{type: "pull_request", parameters: ($p | .required_review_thread_resolution = true)}]' \
+    >"${STUB_DIR}/rules.json"
+  merge
+}
+for n in 2 -1; do
+  _threads_case "${n}"
+  want="${n/#-1/over 100, not counted}"
+  if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "unresolved: '${want}'" <<<"${out}" \
+    && _called "api graphql"; then
+    _ok "bypass: thread resolution required, threads=${n} -> refused"
+  else
+    _bad "threads ${n}: reason='${reason}' merges=${merges} out=${out}"
+  fi
+done
+strict='{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,
+  "required_status_checks":[{"context":"ci"}]}}'
+bypass "up to date required, not behind -> --admin merge" merge '.' "${strict}"
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; echo 3 >"${STUB_DIR}/behind"
+jq -n --argjson r "${strict}" '[$r]' >"${STUB_DIR}/rules.json"
+printf '%s\n' '[{"name":"ci","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "behind main by '3'" <<<"${out}"; then
+  _ok "bypass: up to date required, behind by 3 -> refused, never --admin past it"
+else
+  _bad "strict behind: reason='${reason}' merges=${merges} out=${out}"
+fi
+_fixture; echo BEHIND >"${STUB_DIR}/merge-state"
+printf '%s\n' "X Pull request acme/site#7 is not mergeable: the head branch is not up to date with the base branch." \
+  >"${STUB_DIR}/merge.seq"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 1 && "${admins}" -eq 0 ]]; then
+  _ok "BEHIND -> gh's normal path without --admin, so gh refuses and the PR is labeled"
+else
+  _bad "behind state: reason='${reason}' merges=${merges} admins=${admins}"
+fi
+pinned_ci='{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"ci","integration_id":15368}]}}'
+_app_case() { # _app_case APP_ID CONCLUSION
+  _fixture; echo BLOCKED >"${STUB_DIR}/merge-state"
+  jq -n --argjson r "${pinned_ci}" '[$r]' >"${STUB_DIR}/rules.json"
+  printf '%s\n' '[{"name":"ci","bucket":"pass"}]' >"${STUB_DIR}/checks.1.json"
+  jq -n --argjson a "$1" --arg c "$2" '{check_runs: [{name: "ci", app: {id: $a}, conclusion: $c}]}' \
+    >"${STUB_DIR}/head-runs.json"
+  merge
+}
+_app_case 15368 success
+if [[ -z "${reason}" && "${merges}" -eq 1 && "${admins}" -eq 1 ]] \
+  && _called "api -X GET repos/acme/site/commits/${sha}/check-runs -f check_name=ci -f per_page=100 [token=read-token]"; then
+  _ok "bypass: required check pinned to an app, passed from that app -> --admin merge"
+else
+  _bad "pinned app ok: reason='${reason}' merges=${merges} out=${out} calls=$(<"${STUB_DIR}/calls.log")"
+fi
+_app_case 999 success
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "from app 15368" <<<"${out}"; then
+  _ok "bypass: required check pinned to an app, passed from another app -> refused"
+else
+  _bad "pinned app other: reason='${reason}' merges=${merges} out=${out}"
+fi
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; : >"${STUB_DIR}/fail.pr-review"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "approval failed, so a bypass" <<<"${out}"; then
+  _ok "bypass: the App's approval failed -> refused, no --admin"
+else
+  _bad "approval failed: reason='${reason}' merges=${merges} out=${out}"
+fi
+
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; : >"${STUB_DIR}/fail.rules"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "could not read the rules on main" <<<"${out}"; then
+  _ok "unreadable branch rules -> merge-failed, no merge"
+else
+  _bad "rules unreadable: reason='${reason}' merges=${merges} out=${out}"
+fi
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; _rules "tests"
+READ="" merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "no App token to re-read" <<<"${out}"; then
+  _ok "required checks but no read token -> merge-failed, no merge"
+else
+  _bad "no read token: reason='${reason}' merges=${merges} out=${out}"
+fi
+for edit in '.user.login = "someone"' '.state = "closed"' '.draft = true' ".head.sha = \"fedcba9876543210fedcba9876543210fedcba98\"" '.base.ref = "release"'; do
+  _fixture
+  MPR="${edit}" merge
+  if [[ "${rc}" -eq 0 && "${reason}" == merge-failed && "${merges}" -eq 0 ]]; then
+    _ok "pre-merge re-read refuses: ${edit}"
+  else
+    _bad "pre-merge ${edit}: rc=${rc} reason='${reason}' merges=${merges} out=${out}"
+  fi
+done
+_fixture; MPR='.merged = true | .state = "closed"' merge
+if [[ "${rc}" -eq 0 && -z "${reason}" && "${merges}" -eq 0 ]]; then
+  _ok "already merged -> nothing to do, no label"
+else
+  _bad "already merged: rc=${rc} reason='${reason}' merges=${merges}"
+fi
+_fixture; : >"${STUB_DIR}/fail.api"
+merge
+if [[ "${reason}" == merge-failed && "${merges}" -eq 0 ]] && grep -qF "could not re-read the PR" <<<"${out}"; then
+  _ok "unreadable PR before merging -> merge-failed, no merge"
+else
+  _bad "PR unreadable: reason='${reason}' merges=${merges}"
+fi
+
+# --- merge-failed diagnostic: GitHub's state and gh's own words, never a guess ---
+_fixture; echo BLOCKED >"${STUB_DIR}/merge-state"; echo REVIEW_REQUIRED >"${STUB_DIR}/review-decision"
+printf '%s\n' "X Pull request acme/site#7 is not mergeable: the base branch policy prohibits the merge." >"${STUB_DIR}/merge.seq"
+merge
+if [[ "${reason}" == merge-failed ]] \
+  && grep -qF "mergeStateStatus=BLOCKED reviewDecision=REVIEW_REQUIRED" <<<"${out}" \
+  && grep -qF "gh: X Pull request acme/site#7 is not mergeable" <<<"${out}" \
+  && ! grep -qF "app-token" <<<"${out}" && ! grep -qF "head moved, approval missing" <<<"${out}"; then
+  _ok "merge failure logs mergeStateStatus, reviewDecision and gh's error, no token"
+else
+  _bad "diagnostic: out=${out}"
+fi
+_fixture; : >"${STUB_DIR}/fail.pr-merge"; : >"${STUB_DIR}/fail.merge-state"
+merge
+if [[ "${rc}" -eq 0 && "${reason}" == merge-failed && "${merges}" -eq 1 ]] \
+  && grep -qF "mergeStateStatus and reviewDecision unreadable" <<<"${out}"; then
+  _ok "diagnostic read fails -> still merge-failed once, never red"
+else
+  _bad "diagnostic read failure: rc=${rc} reason='${reason}' merges=${merges} out=${out}"
 fi
 
 # --- label step --------------------------------------------------------
@@ -825,7 +1052,7 @@ fi
 # Event run: find the PR and its policy pass.
 _pr() { # _pr N LOGIN STATE HEAD [BASE_REPO [LABELS]]: LABELS comma-separated
   jq -n --argjson n "$1" --arg l "$2" --arg s "$3" --arg h "$4" --arg b "${5:-acme/site}" --arg lb "${6-}" \
-    '{number: $n, user: {login: $l}, state: $s, head: {sha: $h}, base: {ref: "main", repo: {full_name: $b}},
+    '{number: $n, user: {login: $l}, state: $s, merged: false, draft: false, head: {sha: $h}, base: {ref: "main", repo: {full_name: $b}},
       html_url: "https://github.com/acme/site/pull/\($n)",
       labels: ($lb | split(",") | map(select(length > 0) | {name: .}))}' >"${STUB_DIR}/pr.$1.json"
 }
@@ -1011,7 +1238,8 @@ find_pr; first_find="${result}"
 once; first_gate="${result}"
 if [[ "${first_find}" == evaluate && "${first_gate}" == pass ]]; then
   PATH="${here}/stub-dependabot:${PATH}" GITHUB_OUTPUT="${STUB_DIR}/out2" PR_URL="$(_out pr_url)" \
-    HEAD_SHA="$(_out head_sha)" GH_TOKEN=ambient APP_TOKEN=app-token MERGE_ATTEMPTS=3 MERGE_PAUSE_SECONDS=0 \
+    HEAD_SHA="$(_out head_sha)" REPO=acme/site BASE_REF="$(_out base_ref)" READ_TOKEN=read-token \
+    GH_TOKEN=ambient APP_TOKEN=app-token MERGE_ATTEMPTS=3 MERGE_PAUSE_SECONDS=0 \
     bash -c "${evaluate_merge_sh}" >/dev/null 2>&1 || true
 fi
 _pr 7 "dependabot[bot]" closed "${sha}"

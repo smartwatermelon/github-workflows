@@ -148,6 +148,55 @@ gate covers the other risk, a bump that breaks the build.
   was modified"). The merge then tries again: 3 attempts in all, 30
   seconds apart. Each attempt keeps `--match-head-commit`. Any other
   merge error stops at once (#248).
+- Before each attempt the merge step reads the PR again. The PR must be
+  open, not a draft, opened by `dependabot[bot]`, on the same head and
+  the same base. Every required check in the base branch's rulesets
+  must show pass (or skipped) on that head.
+- A ruleset can require a code-owner review, which the App cannot give.
+  The PR is then blocked. Then `gh pr merge` refuses unless it gets the
+  admin flag. The flag sends nothing extra to GitHub. It only skips the
+  client's own refusal. GitHub merges only if the App is a bypass actor
+  on that ruleset. The bypass mode "For pull requests only" is enough.
+- A bypass skips every rule in that ruleset. So the step uses the admin
+  flag only when each rule on the base branch is in this list:
+  - `creation`
+  - `deletion`
+  - `non_fast_forward`
+  - `pull_request`
+  - `required_linear_history`
+  - `required_status_checks`
+- The step checks the required checks itself. The review rule is the one
+  the bypass is for. A squash merge always meets the other four rules.
+  Any other rule labels the PR `merge-failed` instead. Examples are a
+  merge queue, required deployments, or code scanning.
+- The step also checks each parameter of those rules. A parameter it
+  does not know labels the PR `merge-failed`. The known parameters are
+  handled as follows:
+  - Code-owner review, last-push approval and stale-review dismissal:
+    the App approved this head, and the step checks the head again. If
+    the approval failed, there is no bypass merge.
+  - Required approvals: one is accepted. More than one refuses.
+  - Allowed merge methods: the list must include squash.
+  - Required reviewer teams: any team refuses.
+  - Resolved review threads: the step counts open threads. Any open
+    thread refuses.
+  - Dismissal restriction: it controls who can dismiss reviews, so it
+    has no effect on the merge.
+  - Extra approval for unattributed changes: it applies only to Copilot
+    pull requests, so it has no effect on Dependabot.
+  - A required check pinned to an app: a check run of that name from
+    that app must have passed on the head.
+  - Branch must be up to date: the head must not be behind the base.
+    A PR that GitHub marks behind gets no admin flag. Then `gh`
+    refuses it.
+  - Skip on branch creation: it has no effect on a merge.
+- The same rule check runs when GitHub has not computed the merge state
+  yet. In that case `gh` sends the merge without asking. GitHub can then
+  apply a bypass, as cli/cli#14930 reports.
+- Classic branch protection is not a ruleset. A ruleset bypass does not
+  skip it.
+- When the merge fails, the warning shows the PR's `mergeStateStatus`,
+  its `reviewDecision` and the error from `gh`.
 - Since v3.1 the merge runs as the `dependabot-merge-swm` GitHub App. A
   merge made with `GITHUB_TOKEN` starts no `push` workflows, so nothing
   checked `main` after a gate merge (smartwatermelon/dev-env#229). The
@@ -404,7 +453,7 @@ these labels.
 | `dependabot-blocked:no-sanity-check` | The caller names no `sanity_checks`, or a named check never ran or never passed. |
 | `dependabot-blocked:no-checks` | No other check ran, or every other check was skipped. Add a required check such as `standards-check`. |
 | `dependabot-blocked:cannot-evaluate` | Something can't be read: empty `dependency-names` or `updated-dependencies-json`, or the PR head, check list or diff. Also a first-party pin change with no clear direction, or a run that can't see its own check run. |
-| `dependabot-blocked:merge-failed` | No App token for the check reads, the policy status (event mode) or the merge. Or the gate passed and `gh pr merge` failed: head moved, approval missing, branch protection, or the base branch kept changing for all 3 attempts. |
+| `dependabot-blocked:merge-failed` | No App token for the check reads, the policy status (event mode) or the merge. Or the gate passed and the merge did not happen. The re-read before the merge can refuse the PR. It checks the author, state, draft flag, head and base. It also checks the required checks and the rule types. Or `gh pr merge` failed. Or the base branch kept changing on every attempt. The warning names the cause, the merge state and the review decision. |
 | `dependabot-blocked:downgrade` | A dependency goes down, changes tag family, or has no comparable version. Or the diff moves a `smartwatermelon/github-workflows` pin down or to another tag family. Since v3.2. |
 | `dependabot-blocked:first-party-pin` | The diff moves a `smartwatermelon/github-workflows` pin up. First-party pins move by hand. Since v3.3. |
 
@@ -543,6 +592,12 @@ tracks the move to slash-form floating tags.
 Next release: `dependabot-auto-merge/v3.4.0` (not cut yet) adds event
 mode, opt in. See "Event mode". Callers that pass nothing new keep the
 55-minute wait.
+
+The next release also merges a PR that a code-owner review blocks. The
+App merges through its ruleset bypass with `--admin`. It first checks
+the PR and its required checks again. See "The gate (v3)". Where the App
+is not a bypass actor, a blocked PR is still labeled `merge-failed`:
+GitHub refuses the merge instead of `gh`.
 
 Newer releases: Tag `dependabot-auto-merge/v3.3.4` retries a merge that
 lost a base-branch race. Two Dependabot PRs can pass the gate together.

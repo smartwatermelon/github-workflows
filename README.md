@@ -329,7 +329,7 @@ permissions:
 
 jobs:
   dependabot-auto-merge:
-    uses: smartwatermelon/github-workflows/.github/workflows/dependabot-auto-merge.yml@dependabot-auto-merge/v3.4.0
+    uses: smartwatermelon/github-workflows/.github/workflows/dependabot-auto-merge.yml@dependabot-auto-merge/v3.5.0
     with:
       sanity_checks: 'tests'
       mode: event
@@ -589,12 +589,11 @@ callers keep using them for now. Their sections below give the details.
 [Issue #256](https://github.com/smartwatermelon/github-workflows/issues/256)
 tracks the move to slash-form floating tags.
 
-Next release: `dependabot-auto-merge/v3.4.0` (not cut yet) adds event
-mode, opt in. See "Event mode". Callers that pass nothing new keep the
-55-minute wait.
+Tag `dependabot-auto-merge/v3.4.0` added event mode, opt in. See "Event
+mode". Callers that pass nothing new keep the 55-minute wait.
 
-The next release also merges a PR that a code-owner review blocks. The
-App merges through its ruleset bypass with `--admin`. It first checks
+Tag `dependabot-auto-merge/v3.5.0` merges a PR that a code-owner review
+blocks. The App merges through its ruleset bypass with `--admin`. It first checks
 the PR and its required checks again. See "The gate (v3)". Where the App
 is not a bypass actor, a blocked PR is still labeled `merge-failed`:
 GitHub refuses the merge instead of `gh`.

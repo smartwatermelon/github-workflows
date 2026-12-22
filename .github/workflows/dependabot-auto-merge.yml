@@ -60,7 +60,8 @@ name: Dependabot Auto-Merge
 # v3 checks gate; v3.1 App merge; v3.2 no downgrades; v3.3 first-party labels.
 # v3.3.1: the read token gets actions: read, so private repos can read checks.
 # v3.3.2: only workflow and action.yml files need a readable diff, not lockfiles.
-# v3.4: event mode (opt in). Merge through the App's ruleset bypass, after a pre-merge re-check.
+# v3.4: event mode (opt in).
+# v3.5: merge through the App's ruleset bypass, after a pre-merge re-check.
 
 on:
   workflow_call:
